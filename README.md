@@ -11,7 +11,10 @@
 </p>
 
 Zero-dependency, pure-Python assembler and cryptographic verifier for **FITQ 1.0** models with omitted host-side n-gram / Engram lookup tables (`--table omit`).
-Instead of redundantly downloading the same **100 GB** quantized Engram table inside every BPW variant (`2.0 / 2.5 / 3.0 / 3.25 / 3.5 bpw`), download one compact base model + one shared Engram pack and assemble a spec-compliant `model.fitq` locally at SSD/NVMe speed — **no GPU, no PyTorch, no re-quantization**.
+
+Avoid redundantly downloading the same **100 GB** quantized Engram table inside every BPW variant (`2.0 / 2.5 / 3.0 / 3.25 / 3.5 bpw`).
+
+Download one compact base model + one shared Engram pack, then assemble a spec-compliant `model.fitq` locally at SSD/NVMe speed — **no GPU, no PyTorch, no re-quantization**.
 
 **Jump to:** [Quick Start](#quick-start) · [Key Features](#key-features) · [Size Comparison](#size-comparison-deepseek-v41-flash-1214--20-bpw) · [CLI Options](#cli-options-assemble) · [License](#license)
 

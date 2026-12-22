@@ -11,7 +11,8 @@
 </p>
 
 호스트 측 n-gram / Engram 룩업 테이블이 제외된(`--table omit`) **FITQ 1.0** 모델을 로컬에서 무손실 결합·검증하는 **제로 의존성 순수 Python 도구**입니다.
-`DeepSeek-V4.1-Flash-1214`의 Engram 테이블은 원본 FP8 기준 **202.8 GB**이며, FITQ `4.0 bpw (t4 packedrow)`로 양자화하면 **품질 손실 거의 없이 정확히 절반(`99.8 GB`)**으로 줄어들고 `2.0 / 2.5 / 3.0 / 3.25 / 3.5 bpw` 전 모델에 **100% 공용**으로 들어갑니다.
+
+`DeepSeek-V4.1-Flash-1214`의 Engram 테이블은 원본 FP8 **202.8 GB**이며, FITQ `4.0 bpw (t4 packedrow)`로 품질 손실 거의 없이 절반(`99.8 GB`)으로 줄여 `2.0 / 2.5 / 3.0 / 3.25 / 3.5 bpw` 전 모델에 **100% 공용**으로 결합합니다.
 
 매 BPW 모델마다 100 GB씩 중복 다운로드할 필요 없이 **원하는 BPW 경량 모델 + 공용 Engram 팩 1개**만 받아 **GPU·PyTorch·재양자화 없이** SSD/NVMe 속도로 표준 FITQ 1.0 `model.fitq`를 조립합니다.
 
