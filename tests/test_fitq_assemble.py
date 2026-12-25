@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Comprehensive stdlib unittest suite for fitq_assemble.py (FITQ 1.0 + FITQ 2.0)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+import fitq_assemble as fa  # noqa: E402
+
+
+# =============================================================================
+# Synthetic fixture builders (pure stdlib, 100% spec-compliant)
+# =============================================================================
+
+NAMES_V2 = {
+    "embedding": "model.embed_tokens.weight",
+    "experts": "mlp.experts",
+    "head": "lm_head.weight",
+    "layers": "model.layers.",
+}
+
+
+def _f32_bytes(vals: list[float]) -> bytes:
+    return struct.pack(f"<{len(vals)}f", *vals)
+
+
+def _f16_ones_bytes(n: int) -> bytes:
+    # IEEE-754 FP16 1.0 == 0x3C00
+    return struct.pack(f"<{n}H", *([0x3C00] * n))
+
+
+def _u32_bytes(vals: list[int]) -> bytes:
+    return struct.pack(f"<{len(vals)}I", *vals)
+
+
+def _write_v1_fitq(
+    out_dir: Path,
+    *,
+    filename: str = "model.fitq",
+    entries: dict[str, dict],
+    payloads: dict[str, dict[str, bytes]],
+    source_model: str = "test/DummyModel",
+    table_meta: str | None = None,
+    companions: dict[str, bytes] | None = None,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    source_files: dict[str, dict] = {}
+    if companions:
+        for fn, data in companions.items():
+            (out_dir / fn).write_bytes(data)
+            source_files[fn] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    part_sizes: dict[str, dict[str, int]] = {}
+    tensor_hashes: dict[str, str] = {}
+    for tn in sorted(entries):
+        part_sizes[tn] = {}
+        th = hashlib.sha256()
+        for pn in sorted(payloads[tn]):
+            b = payloads[tn][pn]
+            part_sizes[tn][pn] = len(b)
+            th.update(b)
+        tensor_hashes[tn] = th.hexdigest()
+
+    meta: dict = {
+        "snapshot": "1.0",
+        "source_model": source_model,
+        "partial": None,
+    }
+    if table_meta is not None:
+        meta["table"] = table_meta
+    if source_files:
+        meta["source_files"] = source_files
+
+    signed_text, H, total_size, offsets = fa.build_header10(entries, part_sizes, tensor_hashes, meta)
+    fitq_path = out_dir / filename
+    with open(fitq_path, "wb") as f:
+        f.write(fa.FORMAT_MAGIC + struct.pack("<IQ", fa.FORMAT_VERSION, H))
+        f.write(signed_text + b" " * (H - len(signed_text)))
+        cur = 0
+        for tn in sorted(entries):
+            for pn in sorted(payloads[tn]):
+                want = offsets[tn][pn]
+                if want > cur:
+                    f.write(b"\x00" * (want - cur))
+                    cur = want
+                b = payloads[tn][pn]
+                f.write(b)
+                cur += len(b)
+        assert f.tell() == total_size
+    return fitq_path
+
+
+def _write_v2_checkpoint(
+    out_dir: Path,
+    *,
+    shard_bins: list[tuple[str | None, list[str]]],
+    entries: dict[str, dict],
+    payloads: dict[str, dict[str, bytes]],
+    source_model: str = "test/DummyModel",
+    snapshot: str = "2.0",
+    table_meta: str | None = None,
+    partial: dict | None = None,
+    trim: dict | None = None,
+    companions: dict[str, bytes] | None = None,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    source_files: dict[str, dict] = {}
+    if companions:
+        for fn, data in companions.items():
+            (out_dir / fn).write_bytes(data)
+            source_files[fn] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    n_shards = len(shard_bins)
+    shards_meta: list[dict] = []
+    out_tensors: dict[str, dict] = {}
+    tensor_hashes: dict[str, str] = {}
+    weight_map: dict[str, str] = {}
+    total_payload = 0
+
+    for si, (grp, tnames) in enumerate(shard_bins):
+        fname = (
+            fa.SAFETENSORS_SINGLE_NAME
+            if n_shards == 1
+            else f"model-{si + 1:05d}-of-{n_shards:05d}{fa.SAFETENSORS_EXT}"
+        )
+        items = []
+        for tn in sorted(tnames):
+            rec = dict(entries[tn])
+            parts_map = {}
+            th = hashlib.sha256()
+            for pn in sorted(payloads[tn]):
+                st_name, st_dt, st_sh, st_nb, force_a = fa.safetensors_part_spec_v2(tn, rec, pn)
+                b = payloads[tn][pn]
+                assert len(b) == st_nb, f"{tn}.{pn}: {len(b)} != {st_nb}"
+                items.append((tn, pn, st_name, st_dt, st_sh, st_nb, force_a))
+                parts_map[pn] = st_name
+                th.update(b)
+                weight_map[st_name] = fname
+                total_payload += st_nb
+            rec["parts"] = parts_map
+            rec["shard"] = si
+            out_tensors[tn] = rec
+            tensor_hashes[tn] = th.hexdigest()
+
+        lay = fa.build_safetensors_shard_layout_v2(items, snapshot=snapshot, manifest_name=fa.MANIFEST_NAME)
+        sp = out_dir / fname
+        sh = hashlib.sha256()
+        with open(sp, "wb") as f:
+            f.write(lay["header_prefix"])
+            sh.update(lay["header_prefix"])
+            cur = 0
+            for ln, pn, rel_off, nb in lay["ordered_parts"]:
+                if rel_off > cur:
+                    pad = b"\x00" * (rel_off - cur)
+                    f.write(pad)
+                    sh.update(pad)
+                    cur = rel_off
+                b = payloads[ln][pn]
+                f.write(b)
+                sh.update(b)
+                cur += nb
+            if lay["spad"] > 0:
+                spad = b"\x00" * lay["spad"]
+                f.write(spad)
+                sh.update(spad)
+            assert f.tell() == lay["total_bytes"]
+
+        sm = {
+            "file": fname,
+            "bytes": lay["total_bytes"],
+            "data_offset": lay["data_offset"],
+            "sha256": sh.hexdigest(),
+        }
+        if grp is not None:
+            sm["group"] = grp
+        shards_meta.append(sm)
+
+    meta: dict = {
+        "snapshot": snapshot,
+        "source_model": source_model,
+        "names": dict(NAMES_V2),
+        "partial": partial,
+        "a8_block_size": 128,
+    }
+    if trim is not None:
+        meta["trim"] = trim
+    if table_meta is not None:
+        meta["table"] = table_meta
+    if source_files:
+        meta["source_files"] = source_files
+
+    idx_bytes = fa.build_safetensors_index_v2(weight_map, total_payload, snapshot=snapshot)
+    (out_dir / fa.index_name_for_shards_v2(shards_meta)).write_bytes(idx_bytes)
+
+    man_bytes, _ = fa.build_manifest_v2(out_tensors, tensor_hashes, shards_meta, meta)
+    man_path = out_dir / fa.MANIFEST_NAME
+    man_path.write_bytes(man_bytes)
+    return man_path
+
+
+def _sample_v2_base_parts() -> tuple[dict[str, dict], dict[str, dict[str, bytes]]]:
+    unit_fq2 = struct.unpack(">f", bytes.fromhex("3e004030"))[0]
+    entries = {
+        "L0.in.q": {
+            "kind": "signs",
+            "layer": 0,
+            "role": "signs",
+            "shape": [32],
+            "n": 32,
+            "block": 16,
+        },
+        "model.layers.0.self_attn.q_proj.weight": {
+            "kind": "packed",
+            "layer": 0,
+            "role": "attn",
+            "shape": [16, 32],
+            "code": "fq2",
+            "effort": "1x",
+            "rot_in": 16,
+            "rot_out": 1,
+            "sign_in": "L0.in.q",
+            "tile_order": "input_major",
+            "unit": unit_fq2,
+        },
+        "model.layers.0.self_attn.v_proj.weight": {
+            "kind": "plain8",
+            "layer": 0,
+            "role": "attn",
+            "shape": [16, 16],
+            "rot_in": 1,
+            "rot_out": 1,
+            "sign_in": None,
+        },
+        "model.layers.0.input_layernorm.weight": {
+            "kind": "exact",
+            "layer": 0,
+            "role": "norm",
+            "shape": [32],
+            "dtype": "BF16",
+        },
+        "model.embed_tokens.weight": {
+            "kind": "exact",
+            "layer": -1,
+            "role": "embed",
+            "shape": [8, 16],
+            "dtype": "F16",
+        },
+    }
+    payloads = {
+        "L0.in.q": {"bits": _u32_bytes([0xA55AA55A])},
+        "model.layers.0.self_attn.q_proj.weight": {
+            "streams": _u32_bytes([0x12345678 + i for i in range(2 * 1 * 16)]),
+            "s_row": _f32_bytes([0.125 + 0.01 * i for i in range(16)]),
+        },
+        "model.layers.0.self_attn.v_proj.weight": {
+            "u8": bytes([(i * 17) & 0xFF for i in range(16 * 16)]),
+            "s_row": _f32_bytes([0.25 + 0.01 * i for i in range(16)]),
+        },
+        "model.layers.0.input_layernorm.weight": {
+            "data": struct.pack("<32H", *([0x3F80] * 32)),
+        },
+        "model.embed_tokens.weight": {
+            "data": _f16_ones_bytes(8 * 16),
+        },
+    }
+    return entries, payloads
+
+
+def _sample_v2_engram_parts(seed_offset: int = 0) -> tuple[dict[str, dict], dict[str, dict[str, bytes]]]:
+    unit_fq4 = struct.unpack(">f", bytes.fromhex("3df62acf"))[0]
+    rw_256 = fa.row_words_v2(256, "fq4")  # 32 words/row
+    entries = {
+        "model.engram.table.weight": {
+            "kind": "packedrow",
+            "layer": -1,
+            "role": "table",
+            "shape": [4, 256],
+            "code": "fq4",
+            "effort": "1x",
+            "unit": unit_fq4,
+        },
+        "model.engram.short_table.weight": {
+            "kind": "int8row",
+            "layer": -1,
+            "role": "table_const",
+            "shape": [4, 32],
+        },
+    }
+    payloads = {
+        "model.engram.table.weight": {
+            "scale": _f16_ones_bytes(4),
+            "streams": _u32_bytes([(0x01020304 + seed_offset + i) & 0xFFFFFFFF for i in range(4 * rw_256)]),
+        },
+        "model.engram.short_table.weight": {
+            "scale": _f16_ones_bytes(4),
+            "u8": bytes([(128 + seed_offset + i) & 0xFF for i in range(4 * 32)]),
+        },
+    }
+    return entries, payloads
+
+
+def _make_config_bytes(with_qc: bool = True, snapshot: str = "2.0") -> bytes:
+    doc: dict = {"model_type": "dummy_moe", "hidden_size": 32, "num_hidden_layers": 1}
+    if with_qc:
+        doc["quantization_config"] = fa.quantization_config_v2(snapshot=snapshot)
+    return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+
+
+# =============================================================================
+# Test Suite
+# =============================================================================
+
+class TestFitq10Regression(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(dir=str(REPO_ROOT.parent / "scratch"))
+        self.root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_v1_assemble_inspect_verify_and_bitflip(self) -> None:
+        base_entries = {
+            "model.embed_tokens.weight": {"kind": "exact", "layer": -1, "role": "embed", "shape": [4, 16], "dtype": "F16"},
+            "model.layers.0.norm.weight": {"kind": "exact", "layer": 0, "role": "norm", "shape": [16], "dtype": "F32"},
+        }
+        base_payloads = {
+            "model.embed_tokens.weight": {"data": _f16_ones_bytes(64)},
+            "model.layers.0.norm.weight": {"data": _f32_bytes([1.0] * 16)},
+        }
+        eng_entries = {
+            "model.engram.table": {"kind": "packedrow", "layer": -1, "role": "table", "shape": [2, 256], "code": "t4"},
+        }
+        eng_payloads = {
+            "model.engram.table": {"scale": _f16_ones_bytes(2), "streams": _u32_bytes([0xDEADBEEF] * 64)},
+        }
+
+        base_dir = self.root / "v1_base"
+        eng_dir = self.root / "v1_engram"
+        out_dir = self.root / "v1_out"
+        _write_v1_fitq(
+            base_dir,
+            entries=base_entries,
+            payloads=base_payloads,
+            companions={"config.json": b'{"model_type":"dummy"}\n', "tokenizer.json": b"{}\n"},
+        )
+        _write_v1_fitq(eng_dir, filename="engram_4bpw.fitq", entries=eng_entries, payloads=eng_payloads, table_meta="t4")
+
+        self.assertEqual(fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dir), "--out", str(out_dir)]), 0)
+        self.assertTrue((out_dir / "model.fitq").is_file())
+        self.assertTrue((out_dir / "model.fitq.sha256").is_file())
+        self.assertTrue((out_dir / "SHA256SUMS.txt").is_file())
+        self.assertTrue((out_dir / "config.json").is_file())
+
+        self.assertEqual(fa.main(["inspect", str(out_dir)]), 0)
+        self.assertEqual(fa.main(["verify", str(out_dir)]), 0)
+        self.assertEqual(fa.main(["verify", str(out_dir), "--fast"]), 0)
+
+        # Flip 1 bit in final payload byte -> full verify MUST fail
+        mf = out_dir / "model.fitq"
+        data = bytearray(mf.read_bytes())
+        data[-1] ^= 0x01
+        mf.write_bytes(bytes(data))
+        self.assertNotEqual(fa.main(["verify", str(out_dir)]), 0)
+
+
+class TestFitq20SpecAndAssembler(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(dir=str(REPO_ROOT.parent / "scratch"))
+        self.root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_normative_v2_weights_sha256_vector_and_reshard_invariance(self) -> None:
+        # Exact normative vector from FORMAT.md §1.2
+        unit_f32 = struct.unpack(">f", bytes.fromhex("3f40bff2"))[0]
+        tsha = {
+            "L0.in.q": "11" * 32,
+            "model.layers.0.self_attn.q_proj.weight": "22" * 32,
+        }
+        single_tensors = {
+            "L0.in.q": {
+                "block": 16, "kind": "signs", "layer": 0, "n": 16,
+                "parts": {"bits": "L0.in.q.signs"}, "role": "signs", "shape": [16], "shard": 0,
+            },
+            "model.layers.0.self_attn.q_proj.weight": {
+                "code": "fq0p5", "effort": "1x", "kind": "packed", "layer": 0,
+                "parts": {
+                    "s_row": "model.layers.0.self_attn.q_proj.weight.s_row",
+                    "streams": "model.layers.0.self_attn.q_proj.weight.streams",
+                },
+                "role": "attn", "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
+                "tile_order": "input_major", "unit": unit_f32, "shard": 0,
+            },
+        }
+        sharded_tensors = {
+            k: dict(v, shard=idx) for idx, (k, v) in enumerate(sorted(single_tensors.items()))
+        }
+        want = "a8b63ca070f293f2b25ca6b06b44407eb517d11efd519e218ae1449a9db55f57"
+        self.assertEqual(fa.logical_weights_sha256_v2(tsha, single_tensors), want)
+        self.assertEqual(fa.logical_weights_sha256_v2(tsha, sharded_tensors), want)
+
+        # Full on-disk single-shard vs multi-shard vs assembled invariance check
+        base_e, base_p = _sample_v2_base_parts()
+        eng_e, eng_p = _sample_v2_engram_parts()
+        all_e = {**base_e, **eng_e}
+        all_p = {**base_p, **eng_p}
+
+        d_single = self.root / "inv_single"
+        d_multi = self.root / "inv_multi"
+        _write_v2_checkpoint(
+            d_single,
+            shard_bins=[(None, sorted(all_e))],
+            entries=all_e,
+            payloads=all_p,
+            table_meta="fq4",
+            companions={"config.json": _make_config_bytes()},
+        )
+        _write_v2_checkpoint(
+            d_multi,
+            shard_bins=[
+                ("native", ["model.embed_tokens.weight", "model.layers.0.input_layernorm.weight"]),
+                ("core", ["L0.in.q", "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.v_proj.weight"]),
+                ("tables", sorted(eng_e)),
+            ],
+            entries=all_e,
+            payloads=all_p,
+            table_meta="fq4",
+            companions={"config.json": _make_config_bytes()},
+        )
+        m_single = json.loads((d_single / fa.MANIFEST_NAME).read_text(encoding="utf-8"))
+        m_multi = json.loads((d_multi / fa.MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(m_single["meta"]["weights_sha256"], m_multi["meta"]["weights_sha256"])
+        self.assertEqual(fa.main(["verify", str(d_single)]), 0)
+        self.assertEqual(fa.main(["verify", str(d_multi)]), 0)
+
+    def _build_v2_base_and_engram(self, *, single_shard_inputs: bool = False) -> tuple[Path, Path]:
+        base_e, base_p = _sample_v2_base_parts()
+        eng_e, eng_p = _sample_v2_engram_parts()
+        base_dir = self.root / ("v2_base_1s" if single_shard_inputs else "v2_base")
+        eng_dir = self.root / ("v2_eng_1s" if single_shard_inputs else "v2_eng")
+        if single_shard_inputs:
+            b_bins = [(None, sorted(base_e))]
+        else:
+            b_bins = [
+                ("native", ["model.embed_tokens.weight", "model.layers.0.input_layernorm.weight"]),
+                ("core", ["L0.in.q", "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.v_proj.weight"]),
+            ]
+        _write_v2_checkpoint(
+            base_dir,
+            shard_bins=b_bins,
+            entries=base_e,
+            payloads=base_p,
+            companions={"config.json": _make_config_bytes(with_qc=False), "tokenizer.json": b'{"version":"1.0"}\n'},
+        )
+        _write_v2_checkpoint(
+            eng_dir,
+            shard_bins=[("tables", sorted(eng_e))],
+            entries=eng_e,
+            payloads=eng_p,
+            table_meta="fq4",
+            partial=None,
+        )
+        return base_dir, eng_dir
+
+    def test_v2_assemble_auto_hardlink_copy_and_speed(self) -> None:
+        base_dir, eng_dir = self._build_v2_base_and_engram()
+
+        # 1. auto mode
+        out_auto = self.root / "out_auto"
+        t0 = time.monotonic()
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dir), "--out", str(out_auto), "--link-mode", "auto"]),
+            0,
+        )
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 1.0, f"zero-copy FITQ 2.0 assembly took {dt:.3f}s (>= 1s)")
+        self.assertEqual(fa.main(["inspect", str(out_auto)]), 0)
+        self.assertEqual(fa.main(["verify", str(out_auto)]), 0)
+        self.assertEqual(fa.main(["verify", str(out_auto), "--fast"]), 0)
+
+        # Verify config.json quantization_config was injected AND source_files kept valid
+        cfg = json.loads((out_auto / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["quantization_config"], fa.quantization_config_v2("2.0"))
+
+        # Verify canonical manifest JSON formatting (exact byte equality, no trailing newline)
+        raw_man = (out_auto / fa.MANIFEST_NAME).read_bytes()
+        man = json.loads(raw_man.decode("ascii"))
+        self.assertEqual(fa.canonical_json(man).encode("ascii"), raw_man)
+        self.assertEqual(len(man["meta"]["shards"]), 3)
+        for sm in man["meta"]["shards"]:
+            self.assertEqual(sm["bytes"] % 16384, 0)
+            self.assertEqual(sm["data_offset"] % 256, 0)
+
+        # Verify model.safetensors.index.json metadata.total_size & weight_map
+        idx = json.loads((out_auto / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        self.assertEqual(idx["metadata"]["format"], "fitq")
+        self.assertEqual(idx["metadata"]["tile_order"], "input_major")
+        self.assertEqual(idx["weight_map"]["model.engram.table.weight.streams"], "model-00003-of-00003.safetensors")
+
+        # 2. hardlink mode (verify zero-copy same inode)
+        out_hl = self.root / "out_hardlink"
+        self.assertEqual(
+            fa.main([
+                "assemble", "--base", str(base_dir), "--engram", str(eng_dir),
+                "--out", str(out_hl), "--link-mode", "hardlink", "--verify-payloads",
+            ]),
+            0,
+        )
+        self.assertEqual(
+            os.stat(base_dir / "model-00001-of-00002.safetensors").st_ino,
+            os.stat(out_hl / "model-00001-of-00003.safetensors").st_ino,
+        )
+        self.assertEqual(
+            os.stat(eng_dir / "model.safetensors").st_ino,
+            os.stat(out_hl / "model-00003-of-00003.safetensors").st_ino,
+        )
+        self.assertEqual(fa.main(["verify", str(out_hl)]), 0)
+
+        # 3. copy mode (verify distinct inode + identical weights_sha256)
+        out_cp = self.root / "out_copy"
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dir), "--out", str(out_cp), "--link-mode", "copy"]),
+            0,
+        )
+        self.assertNotEqual(
+            os.stat(eng_dir / "model.safetensors").st_ino,
+            os.stat(out_cp / "model-00003-of-00003.safetensors").st_ino,
+        )
+        self.assertEqual(fa.main(["verify", str(out_cp)]), 0)
+        m_hl = json.loads((out_hl / fa.MANIFEST_NAME).read_text(encoding="utf-8"))
+        m_cp = json.loads((out_cp / fa.MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(m_hl["meta"]["weights_sha256"], m_cp["meta"]["weights_sha256"])
+
+        # 4. Single-shard base + single-shard engram -> 2-shard renumbering
+        b1, e1 = self._build_v2_base_and_engram(single_shard_inputs=True)
+        out_2s = self.root / "out_2s"
+        self.assertEqual(fa.main(["assemble", "--base", str(b1), "--engram", str(e1), "--out", str(out_2s)]), 0)
+        self.assertTrue((out_2s / "model-00001-of-00002.safetensors").is_file())
+        self.assertTrue((out_2s / "model-00002-of-00002.safetensors").is_file())
+        self.assertEqual(fa.main(["verify", str(out_2s)]), 0)
+        m_2s = json.loads((out_2s / fa.MANIFEST_NAME).read_text(encoding="utf-8"))
+        # Re-sharded weights_sha256 MUST equal the 3-shard version!
+        self.assertEqual(m_2s["meta"]["weights_sha256"], m_hl["meta"]["weights_sha256"])
+
+    def test_v2_assemble_symlink_mode(self) -> None:
+        base_dir, eng_dir = self._build_v2_base_and_engram()
+        out_sym = self.root / "out_symlink"
+
+        # Probe whether OS allows unprivileged symlinks
+        probe_src = self.root / "probe_src.tmp"
+        probe_dst = self.root / "probe_dst.tmp"
+        probe_src.write_bytes(b"ok")
+        can_symlink = False
+        try:
+            os.symlink(str(probe_src), str(probe_dst))
+            can_symlink = True
+            probe_dst.unlink()
+        except OSError:
+            can_symlink = False
+        finally:
+            probe_src.unlink(missing_ok=True)
+
+        if can_symlink:
+            self.assertEqual(
+                fa.main([
+                    "assemble", "--base", str(base_dir), "--engram", str(eng_dir),
+                    "--out", str(out_sym), "--link-mode", "symlink",
+                ]),
+                0,
+            )
+            self.assertTrue((out_sym / "model-00001-of-00003.safetensors").is_symlink())
+            self.assertTrue((out_sym / "model-00003-of-00003.safetensors").is_symlink())
+            self.assertEqual(fa.main(["verify", str(out_sym)]), 0)
+        else:
+            # 1. Explicit --link-mode symlink MUST fail clearly (never silently fall back)
+            self.assertNotEqual(
+                fa.main([
+                    "assemble", "--base", str(base_dir), "--engram", str(eng_dir),
+                    "--out", str(out_sym), "--link-mode", "symlink",
+                ]),
+                0,
+            )
+            # 2. Mock os.symlink -> os.link to verify the exact symlink branch & call arguments
+            calls: list[tuple[str, str]] = []
+
+            def _fake_symlink(src: str, dst: str) -> None:
+                calls.append((src, dst))
+                os.link(src, dst)
+
+            out_sym_mock = self.root / "out_symlink_mock"
+            with mock.patch("os.symlink", side_effect=_fake_symlink):
+                self.assertEqual(
+                    fa.main([
+                        "assemble", "--base", str(base_dir), "--engram", str(eng_dir),
+                        "--out", str(out_sym_mock), "--link-mode", "symlink",
+                    ]),
+                    0,
+                )
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(fa.main(["verify", str(out_sym_mock)]), 0)
+
+    def test_v2_replace_tables_mixed_shard_and_guards(self) -> None:
+        base_e, base_p = _sample_v2_base_parts()
+        old_eng_e, old_eng_p = _sample_v2_engram_parts(seed_offset=0)
+        new_eng_e, new_eng_p = _sample_v2_engram_parts(seed_offset=77)
+
+        # Put old engram tensors in a MIXED shard alongside a base tensor!
+        mixed_base = self.root / "mixed_base"
+        _write_v2_checkpoint(
+            mixed_base,
+            shard_bins=[
+                ("core", ["L0.in.q", "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.v_proj.weight"]),
+                ("mixed", ["model.embed_tokens.weight", "model.layers.0.input_layernorm.weight", *sorted(old_eng_e)]),
+            ],
+            entries={**base_e, **old_eng_e},
+            payloads={**base_p, **old_eng_p},
+            table_meta="fq4",
+            companions={"config.json": _make_config_bytes()},
+        )
+        new_eng = self.root / "new_eng"
+        _write_v2_checkpoint(
+            new_eng,
+            shard_bins=[("tables", sorted(new_eng_e))],
+            entries=new_eng_e,
+            payloads=new_eng_p,
+            table_meta="fq4",
+        )
+
+        out_rep = self.root / "out_replaced"
+        # Refused without --replace-tables
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(mixed_base), "--engram", str(new_eng), "--out", str(out_rep)]),
+            0,
+        )
+        # Succeeds with --replace-tables (repacks mixed shard, zero-copy links untouched shards!)
+        self.assertEqual(
+            fa.main([
+                "assemble", "--base", str(mixed_base), "--engram", str(new_eng),
+                "--out", str(out_rep), "--replace-tables",
+            ]),
+            0,
+        )
+        self.assertEqual(fa.main(["verify", str(out_rep)]), 0)
+
+        # Refuses overwrite without --force; succeeds with --force
+        self.assertNotEqual(
+            fa.main([
+                "assemble", "--base", str(mixed_base), "--engram", str(new_eng),
+                "--out", str(out_rep), "--replace-tables",
+            ]),
+            0,
+        )
+        self.assertEqual(
+            fa.main([
+                "assemble", "--base", str(mixed_base), "--engram", str(new_eng),
+                "--out", str(out_rep), "--replace-tables", "--force",
+            ]),
+            0,
+        )
+        self.assertEqual(fa.main(["verify", str(out_rep)]), 0)
+
+    def test_v2_negative_corruptions_must_fail(self) -> None:
+        base_dir, eng_dir = self._build_v2_base_and_engram()
+        out_ok = self.root / "neg_base"
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dir), "--out", str(out_ok), "--link-mode", "copy"]),
+            0,
+        )
+        self.assertEqual(fa.main(["verify", str(out_ok)]), 0)
+
+        def _clone(tag: str) -> Path:
+            dst = self.root / f"neg_{tag}"
+            import shutil
+            shutil.copytree(out_ok, dst)
+            return dst
+
+        # 1. 1-bit flip inside a tensor payload byte -> verify MUST fail!
+        d1 = _clone("payload_bitflip")
+        sp1 = d1 / "model-00003-of-00003.safetensors"
+        raw = bytearray(sp1.read_bytes())
+        _, doff, st_hdr, _ = fa.read_safetensors_header_v2(sp1)
+        t_off = doff + st_hdr["model.engram.table.weight.streams"]["data_offsets"][0]
+        raw[t_off] ^= 0x01
+        sp1.write_bytes(bytes(raw))
+        self.assertNotEqual(fa.main(["verify", str(d1)]), 0)
+
+        # 2. 1-bit flip inside __fitq_shard_pad padding byte -> verify MUST fail!
+        d2 = _clone("pad_bitflip")
+        sp2 = d2 / "model-00003-of-00003.safetensors"
+        raw2 = bytearray(sp2.read_bytes())
+        raw2[-1] ^= 0x80
+        sp2.write_bytes(bytes(raw2))
+        self.assertNotEqual(fa.main(["verify", str(d2)]), 0)
+
+        # 3. 1-bit flip in fitq_manifest.json -> verify MUST fail!
+        d3 = _clone("manifest_corrupt")
+        mp3 = d3 / fa.MANIFEST_NAME
+        txt3 = mp3.read_text(encoding="ascii")
+        mp3.write_text(txt3.replace('"fq4"', '"fq5"', 1), encoding="ascii")
+        self.assertNotEqual(fa.main(["verify", str(d3)]), 0)
+
+        # 4. Misaligned shard size (truncate 1 byte -> breaks 16 KiB invariant) -> verify MUST fail!
+        d4 = _clone("misaligned_shard")
+        sp4 = d4 / "model-00001-of-00003.safetensors"
+        sp4.write_bytes(sp4.read_bytes()[:-1])
+        self.assertNotEqual(fa.main(["verify", str(d4)]), 0)
+
+        # 5. Tampered model.safetensors.index.json total_size -> verify MUST fail!
+        d5 = _clone("bad_index")
+        idx_p = d5 / "model.safetensors.index.json"
+        idx_doc = json.loads(idx_p.read_text(encoding="utf-8"))
+        idx_doc["metadata"]["total_size"] += 4
+        idx_p.write_text(json.dumps(idx_doc, indent=2) + "\n", encoding="utf-8")
+        self.assertNotEqual(fa.main(["verify", str(d5)]), 0)
+
+        # 6. Tampered source_file companion (config.json) -> verify MUST fail!
+        d6 = _clone("bad_source_file")
+        (d6 / "config.json").write_text('{"tampered": true}\n', encoding="utf-8")
+        self.assertNotEqual(fa.main(["verify", str(d6)]), 0)
+
+        # 7. Legacy FITQ 1.0 code ("t4") smuggled into FITQ 2.0 manifest -> verify MUST fail!
+        d7 = _clone("legacy_code_in_v2")
+        m7 = json.loads((d7 / fa.MANIFEST_NAME).read_text(encoding="ascii"))
+        m7["tensors"]["model.engram.table.weight"]["code"] = "t4"
+        mb7, _ = fa.build_manifest_v2(m7["tensors"], m7["meta"]["tensor_sha256"], m7["meta"]["shards"], m7["meta"])
+        (d7 / fa.MANIFEST_NAME).write_bytes(mb7)
+        self.assertNotEqual(fa.main(["verify", str(d7)]), 0)
+
+        # 8. Trimmed checkpoint (meta.trim non-null) -> default verify MUST fail, --allow-trim passes!
+        d8 = self.root / "neg_trimmed"
+        base_e, base_p = _sample_v2_base_parts()
+        _write_v2_checkpoint(
+            d8,
+            shard_bins=[(None, sorted(base_e))],
+            entries=base_e,
+            payloads=base_p,
+            trim={"layers": 1, "of": 32},
+        )
+        self.assertNotEqual(fa.main(["verify", str(d8)]), 0)
+        self.assertEqual(fa.main(["verify", str(d8), "--allow-trim"]), 0)
+
+        # 9. Mixing FITQ 1.0 base and FITQ 2.0 engram -> assemble MUST fail!
+        v1_dir = self.root / "v1_mix"
+        _write_v1_fitq(
+            v1_dir,
+            entries={"model.embed.weight": {"kind": "exact", "layer": -1, "role": "embed", "shape": [4], "dtype": "F32"}},
+            payloads={"model.embed.weight": {"data": _f32_bytes([1.0, 2.0, 3.0, 4.0])}},
+        )
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(v1_dir), "--engram", str(eng_dir), "--out", str(self.root / "mix_out")]),
+            0,
+        )
+
+    def test_v2_value_checks_and_zero_external_deps(self) -> None:
+        # 1. Non-zero unused high sign bit (n=16 -> bits 16..31 MUST be zero) -> verify MUST fail!
+        d_sign = self.root / "bad_sign"
+        _write_v2_checkpoint(
+            d_sign,
+            shard_bins=[(None, ["L0.in.bad"])],
+            entries={"L0.in.bad": {"kind": "signs", "layer": 0, "role": "signs", "shape": [16], "n": 16, "block": 16}},
+            payloads={"L0.in.bad": {"bits": _u32_bytes([0x00010000])}},
+        )
+        self.assertNotEqual(fa.main(["verify", str(d_sign)]), 0)
+
+        # 2. Non-zero packedrow tail pad bit (fq2p5, d=96 -> ns=24, 24*10=240 bits, wc=8, cpad=16) -> verify MUST fail!
+        d_pad = self.root / "bad_tail_pad"
+        unit_fq2p5 = struct.unpack(">f", bytes.fromhex("3e05617a"))[0]
+        rw = fa.row_words_v2(96, "fq2p5")
+        bad_words = [0] * rw
+        bad_words[-1] = 0x00000001  # illegal bit inside the 16 low coarse pad bits
+        _write_v2_checkpoint(
+            d_pad,
+            shard_bins=[(None, ["model.engram.tail"])],
+            entries={
+                "model.engram.tail": {
+                    "kind": "packedrow", "layer": -1, "role": "table", "shape": [1, 96],
+                    "code": "fq2p5", "effort": "1x", "unit": unit_fq2p5,
+                }
+            },
+            payloads={"model.engram.tail": {"scale": _f16_ones_bytes(1), "streams": _u32_bytes(bad_words)}},
+        )
+        with self.assertRaisesRegex(fa.FitqFormatError, "non-zero coarse pad bits"):
+            fa._verify_v2(d_pad / fa.MANIFEST_NAME, fast=False)
+
+        # 3. Verify fitq_assemble.py uses strictly stdlib imports (zero third-party dependencies)
+        import ast
+        tree = ast.parse((REPO_ROOT / "fitq_assemble.py").read_text(encoding="utf-8"))
+        stdlib_names = getattr(sys, "stdlib_module_names", set())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    self.assertIn(top, stdlib_names, f"non-stdlib import {top!r} in fitq_assemble.py")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                self.assertIn(top, stdlib_names, f"non-stdlib import {top!r} in fitq_assemble.py")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
