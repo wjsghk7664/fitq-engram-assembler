@@ -631,14 +631,9 @@ def _assemble_v1(
     if out_folder.exists():
         if not out_folder.is_dir():
             raise FitqFormatError(f"{out_folder} exists and is not a directory")
-        has_v2 = (
-            (out_folder / MANIFEST_NAME).exists()
-            or any(out_folder.glob(f"*{SAFETENSORS_EXT}"))
-            or any(out_folder.glob(f"*{SAFETENSORS_EXT}.index.json"))
-        )
-        if has_v2:
+        if (out_folder / MANIFEST_NAME).exists():
             raise FitqFormatError(
-                f"{out_folder} contains FITQ 2.0 checkpoint files; refusing to mix FITQ 1.0 and FITQ 2.0"
+                f"{out_folder} contains FITQ 2.0 {MANIFEST_NAME}; refusing to mix FITQ 1.0 and FITQ 2.0"
             )
     if out_fitq.exists() and not args.force:
         raise FitqFormatError(f"{out_fitq} already exists (pass --force to overwrite)")
@@ -2662,11 +2657,14 @@ def _assemble_v2(
                     weight_map[st_name] = out_fname
                     total_payload_bytes += int(src_locs[tn][pn][2])
 
-        # Explicitly copy all manifest-listed source_files (including dotfiles like .gitattributes),
-        # plus any additional non-hidden companion files from base_folder.
+        # Explicitly copy all manifest-listed source_files (excluding assembler-generated SHA256SUMS.txt,
+        # including dotfiles like .gitattributes), plus any additional non-hidden companion files from base_folder.
         copied_sidecar_names: set[str] = set()
+        extra_copied_names: set[str] = set()
         if base_sf_meta is not None:
             for sf_name in sorted(base_sf_meta):
+                if sf_name == "SHA256SUMS.txt":
+                    continue
                 shutil.copy2(base_folder / sf_name, stage_dir / sf_name)
                 copied_sidecar_names.add(sf_name)
 
@@ -2688,6 +2686,7 @@ def _assemble_v2(
                 continue
             shutil.copy2(item, stage_dir / item.name)
             copied_sidecar_names.add(item.name)
+            extra_copied_names.add(item.name)
         copied_sidecars = len(copied_sidecar_names)
 
         # Merge manifest metadata
@@ -2695,7 +2694,21 @@ def _assemble_v2(
         merged_meta["partial"] = None
         merged_meta.pop("trim", None)
         if isinstance(merged_meta.get("source_files"), dict):
-            merged_meta["source_files"] = {k: dict(v) for k, v in merged_meta["source_files"].items()}
+            sf_out: dict[str, dict[str, Any]] = {
+                k: dict(v) for k, v in merged_meta["source_files"].items() if k != "SHA256SUMS.txt"
+            }
+            merged_meta["source_files"] = sf_out
+        else:
+            sf_out = {}
+            if extra_copied_names:
+                merged_meta["source_files"] = sf_out
+        for name in sorted(extra_copied_names):
+            if _PLAIN_NAME_RE.fullmatch(name) and name not in (".", "..", MANIFEST_NAME, "SHA256SUMS.txt"):
+                fp = stage_dir / name
+                sf_out[name] = {
+                    "bytes": fp.stat().st_size,
+                    "sha256": _file_sha256(fp),
+                }
         if "required_features" in base_meta or "required_features" in eng_meta:
             rf = sorted(set(base_meta.get("required_features") or []) | set(eng_meta.get("required_features") or []))
             if rf:

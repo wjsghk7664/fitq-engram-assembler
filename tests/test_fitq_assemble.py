@@ -965,6 +965,65 @@ class TestFitq20SpecAndAssembler(unittest.TestCase):
                 "assemble", "--base", "a", "--engram", "b", "--out", "c", "--verify-payloads", "--no-verify"
             ])
 
+        # 10. R2 regressions: unlisted base README.md re-assembled with --force; SHA256SUMS.txt in base
+        #     source_files never causes self-referential verify failure; FITQ 1.0 allowed alongside adapter .safetensors
+        base_readme = self.root / "base_unlisted_readme"
+        shutil.copytree(base_dir, base_readme)
+        (base_readme / "README.md").write_text("# Model Card\n", encoding="utf-8")
+        out_readme = self.root / "out_readme"
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_readme), "--engram", str(eng_dir), "--out", str(out_readme)]),
+            0,
+        )
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_readme), "--engram", str(eng_dir), "--out", str(out_readme), "--force"]),
+            0,
+        )
+        self.assertEqual(fa.main(["verify", str(out_readme)]), 0)
+
+        base_sums = self.root / "base_with_sums"
+        _write_v2_checkpoint(
+            base_sums,
+            shard_bins=[("all", sorted(base_e))],
+            entries=base_e,
+            payloads=base_p,
+            companions={
+                "config.json": _make_config_bytes(),
+                "SHA256SUMS.txt": b"0" * 64 + b"  dummy.txt\n",
+            },
+        )
+        out_sums = self.root / "out_sums"
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_sums), "--engram", str(eng_dir), "--out", str(out_sums), "--verify-payloads"]),
+            0,
+        )
+        self.assertEqual(fa.main(["verify", str(out_sums)]), 0)
+        self.assertNotIn("SHA256SUMS.txt", (out_sums / "SHA256SUMS.txt").read_text(encoding="utf-8"))
+
+        # FITQ 1.0 assemble into dir holding an unrelated adapter .safetensors (no fitq_manifest.json) succeeds
+        v1_b = self.root / "v1_b_side"
+        v1_e = self.root / "v1_e_side"
+        _write_v1_fitq(
+            v1_b,
+            entries={"w.weight": {"kind": "exact", "layer": 0, "role": "norm", "shape": [16], "dtype": "F32"}},
+            payloads={"w.weight": {"data": _f32_bytes([1.0] * 16)}},
+        )
+        _write_v1_fitq(
+            v1_e,
+            filename="eng.fitq",
+            entries={"t.weight": {"kind": "packedrow", "layer": -1, "role": "table", "shape": [2, 256], "code": "t4"}},
+            payloads={"t.weight": {"scale": _f16_ones_bytes(2), "streams": _u32_bytes([0x12345678] * 64)}},
+            table_meta="t4",
+        )
+        v1_alongside = self.root / "v1_alongside_adapter"
+        v1_alongside.mkdir()
+        (v1_alongside / "adapter_model.safetensors").write_bytes(b"ADAPTER")
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(v1_b), "--engram", str(v1_e), "--out", str(v1_alongside / "combined.fitq")]),
+            0,
+        )
+        self.assertEqual(fa.main(["verify", str(v1_alongside / "combined.fitq")]), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
