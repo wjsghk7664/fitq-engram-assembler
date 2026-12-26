@@ -299,6 +299,12 @@ def detect_fitq_target(path: Path) -> tuple[int, Path, Path | None]:
         if not man.is_file():
             raise FitqFormatError(f"{abs_p}: sibling {MANIFEST_NAME} not found in {parent}")
         return FORMAT_VERSION_20, man, parent
+    if raw_p.name and (raw_p.name == MANIFEST_NAME or raw_p.suffix.lower() == ".json"):
+        parent = raw_p.parent.resolve()
+        abs_p = parent / raw_p.name
+        if not abs_p.is_file():
+            raise FitqFormatError(f"{abs_p}: file or directory not found")
+        return FORMAT_VERSION_20, abs_p, parent
 
     p = raw_p.resolve()
     if p.is_dir():
@@ -639,14 +645,28 @@ def _assemble_v1(
         raise FitqFormatError(f"{out_fitq} already exists (pass --force to overwrite)")
     if out_fitq in (base_fitq, engram_fitq):
         raise FitqFormatError("output path must be different from --base and --engram inputs")
-    if copy_sidecars and out_folder.exists() and not args.force:
+    v1_sidecar_items: list[Path] = []
+    if copy_sidecars and base_folder is not None:
+        v1_skip_low = {base_fitq.name.lower(), f"{base_fitq.name}.sha256".lower(), "sha256sums.txt"}
         for item in sorted(base_folder.iterdir()):
-            if item.name.endswith(".fitq") or item.name.endswith(".fitq.sha256") or item.name == "SHA256SUMS.txt":
+            low = item.name.lower()
+            if (
+                low in v1_skip_low
+                or item.name.startswith(".")
+                or low.endswith(".fitq")
+                or low.endswith(".fitq.sha256")
+                or not item.is_file()
+            ):
                 continue
-            if item.is_file() and (out_folder / item.name).exists():
-                raise FitqFormatError(
-                    f"{out_folder / item.name} already exists (pass --force to overwrite)"
-                )
+            v1_sidecar_items.append(item)
+    if out_folder.exists() and not args.force:
+        planned_targets: list[Path] = [out_folder / f"{out_fitq.name}.sha256"]
+        if copy_sidecars and base_folder is not None:
+            planned_targets.append(out_folder / "SHA256SUMS.txt")
+            planned_targets.extend(out_folder / it.name for it in v1_sidecar_items)
+        for dst in planned_targets:
+            if dst.exists() or dst.is_symlink():
+                raise FitqFormatError(f"{dst} already exists (pass --force to overwrite)")
 
     print(f"[assemble] Reading FITQ 1.0 base   : {base_fitq}")
     base_H, base_hdr, _, _ = read_fitq_header(base_fitq)
@@ -850,16 +870,17 @@ def _assemble_v1(
 
     if copy_sidecars and base_folder is not None:
         copied = 0
-        skip = {base_fitq.name, f"{base_fitq.name}.sha256", "SHA256SUMS.txt"}
-        for item in sorted(base_folder.iterdir()):
-            if item.name in skip or item.name.startswith(".") or not item.is_file():
-                continue
+        for item in v1_sidecar_items:
             dst = out_folder / item.name
             shutil.copy2(item, dst)
             copied += 1
         sums_lines = [f"{file_sha}  {out_fitq.name}"]
         for item in sorted(out_folder.iterdir()):
-            if item.name in (out_fitq.name, sha_sidecar.name, "SHA256SUMS.txt") or item.name.startswith("."):
+            if (
+                item.name in (out_fitq.name, sha_sidecar.name)
+                or item.name.lower() == "sha256sums.txt"
+                or item.name.startswith(".")
+            ):
                 continue
             if item.is_file():
                 sums_lines.append(f"{_file_sha256(item)}  {item.name}")
@@ -2286,10 +2307,10 @@ def _sync_config_quantization_config_v2(
     try:
         raw = config_path.read_bytes()
         doc = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise FitqFormatError(f"{config_path}: unreadable or malformed JSON: {exc}") from None
     if type(doc) is not dict:
-        return
+        raise FitqFormatError(f"{config_path}: expected top-level JSON object, got {type(doc).__name__}")
     want_qc = quantization_config_v2(snapshot=snapshot, manifest=MANIFEST_NAME)
     if doc.get("quantization_config") == want_qc:
         return
@@ -2310,6 +2331,7 @@ def _commit_staged_v2_dir(
     out_folder: Path,
     *,
     existed: bool,
+    initial_existing_names: set[str],
     owned_old_files: set[str],
     unowned_existing: set[str],
 ) -> None:
@@ -2323,8 +2345,33 @@ def _commit_staged_v2_dir(
         )
 
     if not existed:
+        if out_folder.exists():
+            raise FitqFormatError(
+                f"{out_folder}: output path appeared concurrently during staging; aborting commit"
+            )
         stage_dir.rename(out_folder)
         return
+
+    if not out_folder.is_dir():
+        raise FitqFormatError(f"{out_folder}: output directory changed during staging; aborting commit")
+    current_entries = list(out_folder.iterdir())
+    current_names = {p.name for p in current_entries}
+    if current_names != initial_existing_names:
+        added = sorted(current_names - initial_existing_names)
+        removed = sorted(initial_existing_names - current_names)
+        raise FitqFormatError(
+            f"{out_folder}: output directory contents changed during staging "
+            f"(added={added}, removed={removed}); aborting commit to preserve user files"
+        )
+    # Never treat a real subdirectory as a manifest-owned file:
+    owned_dirs = [
+        p.name for p in current_entries
+        if p.name in owned_old_files and p.is_dir() and not p.is_symlink()
+    ]
+    if owned_dirs:
+        raise FitqFormatError(
+            f"{out_folder}: refusing to delete directory colliding with manifest-owned file name(s): {sorted(owned_dirs)}"
+        )
 
     backup_dir = out_folder.parent / f".{out_folder.name}.backup.{os.getpid()}"
     if backup_dir.exists():
@@ -2348,7 +2395,7 @@ def _commit_staged_v2_dir(
     try:
         for name in sorted(owned_old_files):
             src = out_folder / name
-            if src.exists() or src.is_symlink():
+            if (src.is_file() or src.is_symlink()):
                 src.rename(backup_dir / name)
                 moved_old.append(name)
         for name in sorted(staged_names):
@@ -2398,6 +2445,7 @@ def _assemble_v2(
     # Crash-safe write guard (FORMAT.md §7): require empty/new dir by default; with --force only replace
     # files strictly owned by a valid existing FITQ 2.0 manifest, never touching unowned user files or FITQ 1.0.
     out_existed = out_folder.exists()
+    initial_existing_names: set[str] = set()
     owned_old_files: set[str] = set()
     unowned_existing: set[str] = set()
     if out_existed:
@@ -2408,8 +2456,8 @@ def _assemble_v2(
             raise FitqFormatError(
                 f"{out_folder} contains FITQ 1.0 checkpoint files; refusing to mix FITQ 1.0 and FITQ 2.0"
             )
-        existing_names = {p.name for p in existing_entries}
-        if existing_names:
+        initial_existing_names = {p.name for p in existing_entries}
+        if initial_existing_names:
             if not args.force:
                 raise FitqFormatError(
                     f"{out_folder} already exists and is not empty (pass --force to overwrite an existing FITQ 2.0 checkpoint)"
@@ -2427,7 +2475,7 @@ def _assemble_v2(
             } | {sm["file"] for sm in old_info["shards"]}
             if isinstance(old_info["meta"].get("source_files"), dict):
                 owned_old_files |= set(old_info["meta"]["source_files"].keys())
-            unowned_existing = existing_names - owned_old_files
+            unowned_existing = initial_existing_names - owned_old_files
 
     print(f"[assemble] Reading FITQ 2.0 base   : {base_folder}")
     base_info = read_fitq_v2_manifest(base_manifest, allow_trim=False, check_shards=True, check_index=True)
@@ -2547,6 +2595,16 @@ def _assemble_v2(
     if not shard_ops:
         raise FitqFormatError("internal: assembled model has zero shards")
 
+    # Refuse symlink chains where an input shard resolves inside the output directory being replaced:
+    if out_existed:
+        for op in shard_ops:
+            src_real = op["src_path"].resolve()
+            if src_real == out_folder or out_folder in src_real.parents:
+                raise FitqFormatError(
+                    f"refusing to overwrite {out_folder}: input shard {op['src_path']} resolves inside "
+                    f"output directory ({src_real}); choose a separate --out directory"
+                )
+
     n_shards = len(shard_ops)
     link_mode = str(getattr(args, "link_mode", "auto"))
 
@@ -2657,32 +2715,37 @@ def _assemble_v2(
                     weight_map[st_name] = out_fname
                     total_payload_bytes += int(src_locs[tn][pn][2])
 
-        # Explicitly copy all manifest-listed source_files (excluding assembler-generated SHA256SUMS.txt,
-        # including dotfiles like .gitattributes), plus any additional non-hidden companion files from base_folder.
+        # Explicitly copy all manifest-listed source_files (excluding assembler-generated SHA256SUMS.txt
+        # case-insensitively, including dotfiles like .gitattributes), plus any additional plain-name
+        # companion files from base_folder that can be tracked cleanly in source_files.
         copied_sidecar_names: set[str] = set()
         extra_copied_names: set[str] = set()
         if base_sf_meta is not None:
             for sf_name in sorted(base_sf_meta):
-                if sf_name == "SHA256SUMS.txt":
+                if sf_name.lower() == "sha256sums.txt":
                     continue
                 shutil.copy2(base_folder / sf_name, stage_dir / sf_name)
                 copied_sidecar_names.add(sf_name)
 
-        skip_names = {
-            MANIFEST_NAME,
-            "SHA256SUMS.txt",
-            index_name_for_shards_v2(base_info["shards"]),
-        } | copied_sidecar_names
+        skip_names_low = {
+            MANIFEST_NAME.lower(),
+            "sha256sums.txt",
+            index_name_for_shards_v2(base_info["shards"]).lower(),
+        } | {n.lower() for n in copied_sidecar_names}
         for sm in base_info["shards"]:
-            skip_names.add(sm["file"])
+            skip_names_low.add(sm["file"].lower())
         for item in sorted(base_folder.iterdir()):
-            if item.name in skip_names or item.name.startswith(".") or not item.is_file():
+            low = item.name.lower()
+            if low in skip_names_low or item.name.startswith(".") or not item.is_file():
                 continue
             if (
-                item.name.endswith(SAFETENSORS_EXT)
-                or item.name.endswith(SAFETENSORS_EXT + ".index.json")
-                or item.suffix.lower() == ".fitq"
+                low.endswith(SAFETENSORS_EXT)
+                or low.endswith(SAFETENSORS_EXT + ".index.json")
+                or low.endswith(".fitq")
+                or low.endswith(".fitq.shard")
             ):
+                continue
+            if not _PLAIN_NAME_RE.fullmatch(item.name):
                 continue
             shutil.copy2(item, stage_dir / item.name)
             copied_sidecar_names.add(item.name)
@@ -2695,7 +2758,7 @@ def _assemble_v2(
         merged_meta.pop("trim", None)
         if isinstance(merged_meta.get("source_files"), dict):
             sf_out: dict[str, dict[str, Any]] = {
-                k: dict(v) for k, v in merged_meta["source_files"].items() if k != "SHA256SUMS.txt"
+                k: dict(v) for k, v in merged_meta["source_files"].items() if k.lower() != "sha256sums.txt"
             }
             merged_meta["source_files"] = sf_out
         else:
@@ -2703,12 +2766,11 @@ def _assemble_v2(
             if extra_copied_names:
                 merged_meta["source_files"] = sf_out
         for name in sorted(extra_copied_names):
-            if _PLAIN_NAME_RE.fullmatch(name) and name not in (".", "..", MANIFEST_NAME, "SHA256SUMS.txt"):
-                fp = stage_dir / name
-                sf_out[name] = {
-                    "bytes": fp.stat().st_size,
-                    "sha256": _file_sha256(fp),
-                }
+            fp = stage_dir / name
+            sf_out[name] = {
+                "bytes": fp.stat().st_size,
+                "sha256": _file_sha256(fp),
+            }
         if "required_features" in base_meta or "required_features" in eng_meta:
             rf = sorted(set(base_meta.get("required_features") or []) | set(eng_meta.get("required_features") or []))
             if rf:
@@ -2736,14 +2798,7 @@ def _assemble_v2(
         stage_manifest_path = stage_dir / MANIFEST_NAME
         stage_manifest_path.write_bytes(manifest_bytes)
 
-        # Round-trip structural + alignment + index check inside staging dir before touching out_folder
-        out_info = read_fitq_v2_manifest(stage_manifest_path, allow_trim=False, check_shards=True, check_index=True)
-
-        # Optional full byte-level payload SHA-256 verification before committing
-        if getattr(args, "verify_payloads", False):
-            _verify_v2_payloads(out_info, quiet=False)
-
-        # Write SHA256SUMS.txt covering manifest, index, shards, and all copied sidecars/source_files
+        # Write SHA256SUMS.txt BEFORE final verification so any filename collision is caught pre-commit
         sums_lines: list[str] = [
             f"{hashlib.sha256(manifest_bytes).hexdigest()}  {MANIFEST_NAME}",
             f"{hashlib.sha256(idx_bytes).hexdigest()}  {idx_name}",
@@ -2752,17 +2807,27 @@ def _assemble_v2(
             sums_lines.append(f"{sm['sha256']}  {sm['file']}")
         sf_meta = merged_meta.get("source_files") if isinstance(merged_meta.get("source_files"), dict) else {}
         for name in sorted(copied_sidecar_names):
+            if name.lower() == "sha256sums.txt":
+                continue
             if name in sf_meta and "sha256" in sf_meta[name]:
                 sums_lines.append(f"{sf_meta[name]['sha256']}  {name}")
             else:
                 sums_lines.append(f"{_file_sha256(stage_dir / name)}  {name}")
         (stage_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
+        # Round-trip structural + alignment + index check inside staging dir before touching out_folder
+        out_info = read_fitq_v2_manifest(stage_manifest_path, allow_trim=False, check_shards=True, check_index=True)
+
+        # Optional full byte-level payload SHA-256 verification before committing
+        if getattr(args, "verify_payloads", False):
+            _verify_v2_payloads(out_info, quiet=False)
+
         # Atomically/reversibly commit staged directory to out_folder
         _commit_staged_v2_dir(
             stage_dir,
             out_folder,
             existed=out_existed,
+            initial_existing_names=initial_existing_names,
             owned_old_files=owned_old_files,
             unowned_existing=unowned_existing,
         )

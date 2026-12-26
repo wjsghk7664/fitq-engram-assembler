@@ -1024,6 +1024,177 @@ class TestFitq20SpecAndAssembler(unittest.TestCase):
         )
         self.assertEqual(fa.main(["verify", str(v1_alongside / "combined.fitq")]), 0)
 
+    def test_v2_r3_safety_and_edge_regressions(self) -> None:
+        import shutil
+
+        base_dir, eng_dir = self._build_v2_base_and_engram()
+
+        # R3 #1: _commit_staged_v2_dir aborts if a file appears concurrently in out_folder during staging,
+        #        and refuses deleting a directory colliding with a manifest-owned file name.
+        out_race = self.root / "r3_race_out"
+        out_race.mkdir()
+        stage_race = self.root / "r3_race_stage"
+        stage_race.mkdir()
+        (stage_race / fa.MANIFEST_NAME).write_text("{}", encoding="utf-8")
+        # Simulate user adding notes.txt after initial empty-dir scan
+        (out_race / "notes.txt").write_text("do not lose\n", encoding="utf-8")
+        with self.assertRaisesRegex(fa.FitqFormatError, "changed during staging"):
+            fa._commit_staged_v2_dir(
+                stage_race,
+                out_race,
+                existed=True,
+                initial_existing_names=set(),
+                owned_old_files=set(),
+                unowned_existing=set(),
+            )
+        self.assertEqual((out_race / "notes.txt").read_text(encoding="utf-8"), "do not lose\n")
+
+        out_dir_coll = self.root / "r3_owned_dir_collision"
+        out_dir_coll.mkdir()
+        (out_dir_coll / "config.json").mkdir()
+        with self.assertRaisesRegex(fa.FitqFormatError, "refusing to delete directory"):
+            fa._commit_staged_v2_dir(
+                stage_race,
+                out_dir_coll,
+                existed=True,
+                initial_existing_names={"config.json"},
+                owned_old_files={"config.json"},
+                unowned_existing=set(),
+            )
+        self.assertTrue((out_dir_coll / "config.json").is_dir())
+
+        # R3 #2: Input shard resolving inside out_folder (symlink chain A -> B -> A --force) MUST be refused.
+        out_chain = self.root / "r3_chain_a"
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dir), "--out", str(out_chain), "--link-mode", "copy"]),
+            0,
+        )
+        # Mock resolve() on base_dir's first shard to point inside out_chain (platform-independent symlink test)
+        orig_resolve = Path.resolve
+        target_shard = base_dir / "model-00001-of-00002.safetensors"
+        aliased_dst = out_chain / "model-00001-of-00003.safetensors"
+
+        def _fake_resolve(self_p: Path, *a, **kw) -> Path:
+            if self_p == target_shard:
+                return orig_resolve(aliased_dst, *a, **kw)
+            return orig_resolve(self_p, *a, **kw)
+
+        with mock.patch.object(Path, "resolve", _fake_resolve):
+            self.assertNotEqual(
+                fa.main([
+                    "assemble", "--base", str(base_dir), "--engram", str(eng_dir),
+                    "--out", str(out_chain), "--link-mode", "copy", "--force",
+                ]),
+                0,
+            )
+        self.assertEqual(fa.main(["verify", str(out_chain)]), 0)
+
+        # R3 #3: _assemble_v1 pre-check matches actual sidecar copy filter (other.fitq not copied,
+        #        SHA256SUMS.txt / .sha256 collisions caught before overwrite without --force).
+        v1_b = self.root / "r3_v1_base"
+        v1_e = self.root / "r3_v1_eng"
+        _write_v1_fitq(
+            v1_b,
+            entries={"w.weight": {"kind": "exact", "layer": 0, "role": "norm", "shape": [16], "dtype": "F32"}},
+            payloads={"w.weight": {"data": _f32_bytes([1.0] * 16)}},
+            companions={"config.json": b'{"k":1}\n'},
+        )
+        (v1_b / "extra_other.fitq").write_bytes(b"NOT_A_SIDECAR")
+        _write_v1_fitq(
+            v1_e,
+            filename="eng.fitq",
+            entries={"t.weight": {"kind": "packedrow", "layer": -1, "role": "table", "shape": [2, 256], "code": "t4"}},
+            payloads={"t.weight": {"scale": _f16_ones_bytes(2), "streams": _u32_bytes([0x12345678] * 64)}},
+            table_meta="t4",
+        )
+        v1_out = self.root / "r3_v1_out"
+        v1_out.mkdir()
+        (v1_out / "SHA256SUMS.txt").write_text("existing sums\n", encoding="utf-8")
+        # Without --force, existing SHA256SUMS.txt MUST block before overwriting!
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(v1_b), "--engram", str(v1_e), "--out", str(v1_out)]),
+            0,
+        )
+        self.assertEqual((v1_out / "SHA256SUMS.txt").read_text(encoding="utf-8"), "existing sums\n")
+        # With --force, succeeds and does NOT copy extra_other.fitq
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(v1_b), "--engram", str(v1_e), "--out", str(v1_out), "--force"]),
+            0,
+        )
+        self.assertFalse((v1_out / "extra_other.fitq").exists())
+        self.assertEqual(fa.main(["verify", str(v1_out)]), 0)
+
+        # R3 #4: detect_fitq_target anchors fitq_manifest.json in its un-dereferenced parent directory
+        fake_link_dir = self.root / "r3_manifest_parent"
+        fake_link_dir.mkdir()
+        man_path = fake_link_dir / fa.MANIFEST_NAME
+        man_path.write_text("{}", encoding="utf-8")
+        ver, resolved_man, resolved_folder = fa.detect_fitq_target(man_path)
+        self.assertEqual(ver, fa.FORMAT_VERSION_20)
+        self.assertEqual(resolved_man, fake_link_dir.resolve() / fa.MANIFEST_NAME)
+        self.assertEqual(resolved_folder, fake_link_dir.resolve())
+
+        # R3 #5: corrupt or non-dict config.json MUST fail assemble instead of silently passing
+        bad_cfg_base = self.root / "r3_bad_cfg_base"
+        base_e, base_p = _sample_v2_base_parts()
+        _write_v2_checkpoint(
+            bad_cfg_base,
+            shard_bins=[("all", sorted(base_e))],
+            entries=base_e,
+            payloads=base_p,
+            companions={"config.json": b"{not valid json"},
+        )
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(bad_cfg_base), "--engram", str(eng_dir), "--out", str(self.root / "r3_bad_cfg_out")]),
+            0,
+        )
+        list_cfg_base = self.root / "r3_list_cfg_base"
+        _write_v2_checkpoint(
+            list_cfg_base,
+            shard_bins=[("all", sorted(base_e))],
+            entries=base_e,
+            payloads=base_p,
+            companions={"config.json": b"[1, 2, 3]\n"},
+        )
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(list_cfg_base), "--engram", str(eng_dir), "--out", str(self.root / "r3_list_cfg_out")]),
+            0,
+        )
+
+        # R3 #6: lowercase sha256sums.txt in base source_files is stripped from output source_files
+        low_sums_base = self.root / "r3_low_sums_base"
+        _write_v2_checkpoint(
+            low_sums_base,
+            shard_bins=[("all", sorted(base_e))],
+            entries=base_e,
+            payloads=base_p,
+            companions={"config.json": _make_config_bytes(), "sha256sums.txt": b"0" * 64 + b"  x\n"},
+        )
+        out_low_sums = self.root / "r3_out_low_sums"
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(low_sums_base), "--engram", str(eng_dir), "--out", str(out_low_sums)]),
+            0,
+        )
+        man_ls = json.loads((out_low_sums / fa.MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertNotIn("sha256sums.txt", man_ls["meta"].get("source_files", {}))
+        self.assertEqual(fa.main(["verify", str(out_low_sums)]), 0)
+
+        # R3 #7: unlisted extra sidecar with spaces/non-ASCII is skipped so --force re-run never collides
+        sp_base = self.root / "r3_spaced_sidecar_base"
+        shutil.copytree(base_dir, sp_base)
+        (sp_base / "notes with spaces.txt").write_text("local memo\n", encoding="utf-8")
+        out_sp = self.root / "r3_out_spaced"
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(sp_base), "--engram", str(eng_dir), "--out", str(out_sp)]),
+            0,
+        )
+        self.assertFalse((out_sp / "notes with spaces.txt").exists())
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(sp_base), "--engram", str(eng_dir), "--out", str(out_sp), "--force"]),
+            0,
+        )
+        self.assertEqual(fa.main(["verify", str(out_sp)]), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
