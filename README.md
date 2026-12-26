@@ -46,32 +46,32 @@ python fitq_assemble.py assemble \
   --out ./ds-2.0bpw-full
 ```
 
-For FITQ 2.0, you can explicitly select how untouched `.safetensors` shards are placed in `--out`:
+For FITQ 2.0, you can choose one explicit `--link-mode` when assembling into a fresh `--out` directory (each command below is a mutually exclusive alternative):
 
 ```bash
 # Default: zero-copy link (symlink on POSIX, hardlink on Windows, automatic copy fallback)
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode auto
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-full --link-mode auto
 
-# Explicit modes: symlink | hardlink | copy
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode symlink
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode hardlink
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode copy
+# Explicit alternatives (pick one): symlink | hardlink | copy
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-sym --link-mode symlink
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-hl --link-mode hardlink
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-copy --link-mode copy
 ```
 
-- **FITQ 2.0 output** (`./full-v2`): renumbered `model-0000k-of-0000n.safetensors` shards, `model.safetensors.index.json` (`weight_map` + `metadata.total_size`), signed canonical `fitq_manifest.json`, `config.json` with `quantization_config`, tokenizer/companion files, and `SHA256SUMS.txt`.
+- **FITQ 2.0 output** (`./ds-2.0bpw-full`): renumbered `model-0000k-of-0000n.safetensors` shards, `model.safetensors.index.json` (`weight_map` + `metadata.total_size`), signed canonical `fitq_manifest.json`, `config.json` with `quantization_config`, tokenizer/companion files, and `SHA256SUMS.txt`.
 - **FITQ 1.0 output** (`./ds-2.0bpw-full`): `model.fitq`, `model.fitq.sha256`, `SHA256SUMS.txt`, `config.json`, `tokenizer.json`, `fitq_stats.json`, etc.
 
 ### 3. Inspect or Verify Any FITQ 1.0 or FITQ 2.0 Model
 
 ```bash
 # Fast metadata, shard layout & Engram status inspection (auto-detects v1 vs v2)
-python fitq_assemble.py inspect ./full-v2
+python fitq_assemble.py inspect ./ds-2.0bpw-full
 
 # Full cryptographic verification (manifest/header signature + weights_sha256 + every shard & tensor SHA-256 + alignment + value checks)
-python fitq_assemble.py verify ./full-v2
+python fitq_assemble.py verify ./ds-2.0bpw-full
 
 # Fast manifest/header + alignment + index check (skips full payload hashing)
-python fitq_assemble.py verify ./full-v2 --fast
+python fitq_assemble.py verify ./ds-2.0bpw-full --fast
 ```
 
 ---

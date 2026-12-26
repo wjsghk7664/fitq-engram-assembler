@@ -46,32 +46,32 @@ python fitq_assemble.py assemble \
   --out ./ds-2.0bpw-full
 ```
 
-对于 FITQ 2.0，可显式指定未改动 `.safetensors` 分片放入 `--out` 的方式：
+对于 FITQ 2.0，在组装到新的 `--out` 目录时可显式选择一种 `--link-mode`（以下各命令为互斥替代方案）：
 
 ```bash
 # 默认：零拷贝链接（POSIX 优先 symlink，Windows 优先 hardlink，必要时自动回退 copy）
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode auto
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-full --link-mode auto
 
-# 显式模式：symlink | hardlink | copy
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode symlink
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode hardlink
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode copy
+# 显式替代模式（任选其一）：symlink | hardlink | copy
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-sym --link-mode symlink
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-hl --link-mode hardlink
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-copy --link-mode copy
 ```
 
-- **FITQ 2.0 输出**（`./full-v2`）：重新编号的 `model-0000k-of-0000n.safetensors` 分片、`model.safetensors.index.json`（`weight_map` + `metadata.total_size`）、已签名的规范 `fitq_manifest.json`、包含 `quantization_config` 的 `config.json`、分词器/附属文件以及 `SHA256SUMS.txt`。
+- **FITQ 2.0 输出**（`./ds-2.0bpw-full`）：重新编号的 `model-0000k-of-0000n.safetensors` 分片、`model.safetensors.index.json`（`weight_map` + `metadata.total_size`）、已签名的规范 `fitq_manifest.json`、包含 `quantization_config` 的 `config.json`、分词器/附属文件以及 `SHA256SUMS.txt`。
 - **FITQ 1.0 输出**（`./ds-2.0bpw-full`）：`model.fitq`、`model.fitq.sha256`、`SHA256SUMS.txt`、`config.json`、`tokenizer.json`、`fitq_stats.json` 等。
 
 ### 3. 检查或校验任意 FITQ 1.0 或 FITQ 2.0 模型
 
 ```bash
 # 快速查看元数据、分片布局与 Engram 状态（自动识别 v1 / v2）
-python fitq_assemble.py inspect ./full-v2
+python fitq_assemble.py inspect ./ds-2.0bpw-full
 
 # 完整加密校验（清单/文件头签名 + weights_sha256 + 每个分片与张量 SHA-256 + 对齐 + 数值不变量）
-python fitq_assemble.py verify ./full-v2
+python fitq_assemble.py verify ./ds-2.0bpw-full
 
 # 快速校验清单/文件头 + 对齐 + 索引（跳过全量负载哈希）
-python fitq_assemble.py verify ./full-v2 --fast
+python fitq_assemble.py verify ./ds-2.0bpw-full --fast
 ```
 
 ---

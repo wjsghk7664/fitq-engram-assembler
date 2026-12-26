@@ -274,6 +274,13 @@ def _check_little_endian() -> None:
 # Auto-detection (FITQ 1.0 vs FITQ 2.0)
 # =============================================================================
 
+def _requested_shard_name(path: Path) -> str | None:
+    raw_p = path.expanduser()
+    if raw_p.suffix.lower() == SAFETENSORS_EXT:
+        return raw_p.name
+    return None
+
+
 def detect_fitq_target(path: Path) -> tuple[int, Path, Path | None]:
     """Auto-detect FITQ container version.
 
@@ -281,10 +288,22 @@ def detect_fitq_target(path: Path) -> tuple[int, Path, Path | None]:
       - ``(1, fitq_file, folder_or_none)`` for FITQ 1.0 (``.fitq`` binary container)
       - ``(2, manifest_json, folder)`` for FITQ 2.0 (``fitq_manifest.json`` + ``.safetensors``)
     """
-    p = path.expanduser().resolve()
+    raw_p = path.expanduser()
+    # Keep symlinked filenames anchored in their own parent directory before dereferencing.
+    if raw_p.name and raw_p.suffix.lower() == SAFETENSORS_EXT:
+        parent = raw_p.parent.resolve()
+        abs_p = parent / raw_p.name
+        if not abs_p.is_file():
+            raise FitqFormatError(f"{abs_p}: file or directory not found")
+        man = parent / MANIFEST_NAME
+        if not man.is_file():
+            raise FitqFormatError(f"{abs_p}: sibling {MANIFEST_NAME} not found in {parent}")
+        return FORMAT_VERSION_20, man, parent
+
+    p = raw_p.resolve()
     if p.is_dir():
         manifest = p / MANIFEST_NAME
-        fitqs = sorted(c for c in p.iterdir() if c.is_file() and c.name.endswith(".fitq"))
+        fitqs = sorted(c for c in p.glob("*.fitq") if c.is_file())
         if manifest.is_file() and fitqs:
             raise FitqFormatError(
                 f"{p}: ambiguous FITQ folder containing both {MANIFEST_NAME} (v2) and {[c.name for c in fitqs]} (v1)"
@@ -304,11 +323,6 @@ def detect_fitq_target(path: Path) -> tuple[int, Path, Path | None]:
         raise FitqFormatError(f"{p}: file or directory not found")
     if p.name == MANIFEST_NAME or p.suffix.lower() == ".json":
         return FORMAT_VERSION_20, p, p.parent
-    if p.suffix.lower() == SAFETENSORS_EXT:
-        man = p.parent / MANIFEST_NAME
-        if not man.is_file():
-            raise FitqFormatError(f"{p}: sibling {MANIFEST_NAME} not found in {p.parent}")
-        return FORMAT_VERSION_20, man, p.parent
     if p.suffix.lower() == ".fitq":
         return FORMAT_VERSION, p, None
     # Sniff magic bytes as fallback
@@ -614,10 +628,30 @@ def _assemble_v1(
         out_fitq = out_folder / "model.fitq"
         copy_sidecars = base_folder is not None
 
+    if out_folder.exists():
+        if not out_folder.is_dir():
+            raise FitqFormatError(f"{out_folder} exists and is not a directory")
+        has_v2 = (
+            (out_folder / MANIFEST_NAME).exists()
+            or any(out_folder.glob(f"*{SAFETENSORS_EXT}"))
+            or any(out_folder.glob(f"*{SAFETENSORS_EXT}.index.json"))
+        )
+        if has_v2:
+            raise FitqFormatError(
+                f"{out_folder} contains FITQ 2.0 checkpoint files; refusing to mix FITQ 1.0 and FITQ 2.0"
+            )
     if out_fitq.exists() and not args.force:
         raise FitqFormatError(f"{out_fitq} already exists (pass --force to overwrite)")
     if out_fitq in (base_fitq, engram_fitq):
         raise FitqFormatError("output path must be different from --base and --engram inputs")
+    if copy_sidecars and out_folder.exists() and not args.force:
+        for item in sorted(base_folder.iterdir()):
+            if item.name.endswith(".fitq") or item.name.endswith(".fitq.sha256") or item.name == "SHA256SUMS.txt":
+                continue
+            if item.is_file() and (out_folder / item.name).exists():
+                raise FitqFormatError(
+                    f"{out_folder / item.name} already exists (pass --force to overwrite)"
+                )
 
     print(f"[assemble] Reading FITQ 1.0 base   : {base_fitq}")
     base_H, base_hdr, _, _ = read_fitq_header(base_fitq)
@@ -628,6 +662,8 @@ def _assemble_v1(
     eng_meta = eng_hdr["meta"]
     if base_meta.get("partial") is not None:
         raise FitqFormatError(f"base model is partial ({base_meta.get('partial')!r}); expected a complete model")
+    if eng_meta.get("partial") is not None:
+        raise FitqFormatError(f"engram pack is partial ({eng_meta.get('partial')!r}); expected a complete engram pack")
 
     bm_src = str(base_meta.get("source_model") or "").strip()
     em_src = str(eng_meta.get("source_model") or "").strip()
@@ -658,6 +694,10 @@ def _assemble_v1(
     eng_set = set(selected_eng)
     for name, e in sorted(base_tensors.items()):
         if name in eng_set:
+            if str(e.get("role", "")) not in TABLE_ROLES:
+                raise FitqFormatError(
+                    f"refusing to replace non-table base tensor {name!r} (role={e.get('role')!r})"
+                )
             if not args.replace_tables:
                 raise FitqFormatError(
                     f"base model already contains table tensor {name!r} (pass --replace-tables to replace it)"
@@ -1121,6 +1161,7 @@ def read_safetensors_header_v2(
     path: Path,
     *,
     require_fitq_alignment: bool = True,
+    expected_snapshot: str | None = None,
 ) -> tuple[int, int, dict[str, Any], list[tuple[int, int, str]]]:
     """Read and strictly validate a FITQ 2.0 safetensors shard header.
 
@@ -1144,6 +1185,15 @@ def read_safetensors_header_v2(
         if require_fitq_alignment and (data_offset % ALIGN_V2) != 0:
             raise FitqFormatError(f"{path}: data_offset {data_offset} is not {ALIGN_V2}-byte aligned")
         raw = f.read(hlen)
+    if require_fitq_alignment:
+        if raw != raw.lstrip(b" \t\r\n"):
+            raise FitqFormatError(f"{path}: unexpected leading whitespace in safetensors header")
+        raw_trimmed = raw.rstrip(b" ")
+        pad_len = len(raw) - len(raw_trimmed)
+        if not raw_trimmed.endswith(b"}") or pad_len >= ALIGN_V2:
+            raise FitqFormatError(
+                f"{path}: safetensors header padding ({pad_len} B) violates minimal {ALIGN_V2}-byte alignment"
+            )
     try:
         hdr = json.loads(
             raw.decode("utf-8"),
@@ -1154,6 +1204,14 @@ def read_safetensors_header_v2(
         raise FitqFormatError(f"{path}: invalid safetensors header JSON: {exc}") from None
     if type(hdr) is not dict:
         raise FitqFormatError(f"{path}: safetensors header must be a JSON object")
+    if "__metadata__" in hdr:
+        smeta_any = hdr["__metadata__"]
+        if type(smeta_any) is not dict or not all(
+            type(k) is str and type(v) is str for k, v in smeta_any.items()
+        ):
+            raise FitqFormatError(
+                f"{path}: safetensors __metadata__ must be an object mapping strings to strings"
+            )
     if require_fitq_alignment:
         smeta = hdr.get("__metadata__")
         if type(smeta) is not dict or smeta.get("format") != QUANT_METHOD:
@@ -1162,6 +1220,21 @@ def read_safetensors_header_v2(
             raise FitqFormatError(
                 f"{path}: safetensors __metadata__.tile_order {smeta.get('tile_order')!r} != {TILE_ORDER_V2!r}"
             )
+        if "manifest" in smeta and smeta["manifest"] != MANIFEST_NAME:
+            raise FitqFormatError(
+                f"{path}: safetensors __metadata__.manifest {smeta['manifest']!r} != {MANIFEST_NAME!r}"
+            )
+        for vkey in ("version", "snapshot"):
+            if vkey in smeta:
+                vval = smeta[vkey]
+                if vval not in VALID_SNAPSHOTS_V2:
+                    raise FitqFormatError(
+                        f"{path}: safetensors __metadata__.{vkey} {vval!r} not in {sorted(VALID_SNAPSHOTS_V2)}"
+                    )
+                if expected_snapshot is not None and vval != expected_snapshot:
+                    raise FitqFormatError(
+                        f"{path}: safetensors __metadata__.{vkey} {vval!r} != manifest snapshot {expected_snapshot!r}"
+                    )
 
     data_len = file_size - data_offset
     spans: list[tuple[int, int, str]] = []
@@ -1200,9 +1273,11 @@ def read_safetensors_header_v2(
 
     spans.sort(key=lambda x: (x[0], x[1]))
     pos = 0
-    for s0, s1, k in spans:
+    for idx, (s0, s1, k) in enumerate(spans):
         if s0 != pos:
             raise FitqFormatError(f"{path}: tensor {k!r} offset {s0} != contiguous {pos}")
+        if require_fitq_alignment and k == SHARD_PAD_TENSOR and idx != len(spans) - 1:
+            raise FitqFormatError(f"{path}: {SHARD_PAD_TENSOR!r} must be the final data span in shard")
         pos = s1
     if pos != data_len:
         raise FitqFormatError(f"{path}: tensors end at {pos} != data_len {data_len}")
@@ -1410,7 +1485,9 @@ def read_fitq_v2_manifest(
     if check_shards:
         for si, sm in enumerate(shards):
             sp = folder / sm["file"]
-            sz, doff, st_hdr, pad_spans = read_safetensors_header_v2(sp, require_fitq_alignment=True)
+            sz, doff, st_hdr, pad_spans = read_safetensors_header_v2(
+                sp, require_fitq_alignment=True, expected_snapshot=snapshot
+            )
             if sz != sm["bytes"]:
                 raise FitqFormatError(
                     f"{sp}: shard size {sz} B != manifest meta.shards[{si}].bytes {sm['bytes']} B"
@@ -1462,7 +1539,11 @@ def read_fitq_v2_manifest(
             if not idx_path.is_file():
                 raise FitqFormatError(f"{folder}: missing safetensors index file {idx_name!r}")
             try:
-                idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+                idx_doc = json.loads(
+                    idx_path.read_text(encoding="utf-8"),
+                    object_pairs_hook=_reject_duplicate_keys,
+                    parse_constant=_reject_json_constant,
+                )
             except (OSError, UnicodeDecodeError, ValueError) as exc:
                 raise FitqFormatError(f"{idx_path}: unreadable index JSON: {exc}") from None
             if type(idx_doc) is not dict or type(idx_doc.get("weight_map")) is not dict or type(idx_doc.get("metadata")) is not dict:
@@ -1471,9 +1552,25 @@ def read_fitq_v2_manifest(
                 raise FitqFormatError(f"{idx_path}: weight_map does not match fitq_manifest.json")
             idx_meta = idx_doc["metadata"]
             if "total_size" in idx_meta:
-                if int(idx_meta["total_size"]) != total_payload_bytes:
+                ts = idx_meta["total_size"]
+                if not _is_int(ts) or ts != total_payload_bytes:
                     raise FitqFormatError(
-                        f"{idx_path}: metadata.total_size {idx_meta['total_size']} != actual payload {total_payload_bytes}"
+                        f"{idx_path}: metadata.total_size {ts!r} != actual payload {total_payload_bytes}"
+                    )
+            if "format" in idx_meta and idx_meta["format"] != QUANT_METHOD:
+                raise FitqFormatError(f"{idx_path}: metadata.format {idx_meta['format']!r} != {QUANT_METHOD!r}")
+            if "tile_order" in idx_meta and idx_meta["tile_order"] != TILE_ORDER_V2:
+                raise FitqFormatError(
+                    f"{idx_path}: metadata.tile_order {idx_meta['tile_order']!r} != {TILE_ORDER_V2!r}"
+                )
+            if "manifest" in idx_meta and idx_meta["manifest"] != MANIFEST_NAME:
+                raise FitqFormatError(
+                    f"{idx_path}: metadata.manifest {idx_meta['manifest']!r} != {MANIFEST_NAME!r}"
+                )
+            for vkey in ("version", "snapshot"):
+                if vkey in idx_meta and idx_meta[vkey] != snapshot:
+                    raise FitqFormatError(
+                        f"{idx_path}: metadata.{vkey} {idx_meta[vkey]!r} != manifest snapshot {snapshot!r}"
                     )
 
     return {
@@ -1876,8 +1973,19 @@ def _verify_v2_payloads(info: dict[str, Any], *, quiet: bool = False) -> None:
             print(f"[verify] Folder source_files ({len(sf_meta)}) OK")
 
 
-def _inspect_v2(manifest_path: Path) -> int:
+def _check_requested_shard_v2(info: dict[str, Any], requested_shard: str | None) -> None:
+    if requested_shard is None:
+        return
+    known = {sm["file"] for sm in info["shards"]}
+    if requested_shard not in known:
+        raise FitqFormatError(
+            f"{info['folder'] / requested_shard}: shard is not registered in {MANIFEST_NAME}"
+        )
+
+
+def _inspect_v2(manifest_path: Path, requested_shard: str | None = None) -> int:
     info = read_fitq_v2_manifest(manifest_path, allow_trim=True, check_shards=True, check_index=True)
+    _check_requested_shard_v2(info, requested_shard)
     meta = info["meta"]
     tensors = info["tensors"]
     shards = info["shards"]
@@ -1928,8 +2036,14 @@ def _inspect_v2(manifest_path: Path) -> int:
     return 0
 
 
-def _verify_v2(manifest_path: Path, fast: bool, allow_trim: bool = False) -> int:
+def _verify_v2(
+    manifest_path: Path,
+    fast: bool,
+    allow_trim: bool = False,
+    requested_shard: str | None = None,
+) -> int:
     info = read_fitq_v2_manifest(manifest_path, allow_trim=allow_trim, check_shards=True, check_index=True)
+    _check_requested_shard_v2(info, requested_shard)
     shards = info["shards"]
     total_shard_bytes = sum(int(sm["bytes"]) for sm in shards)
     print(
@@ -2196,12 +2310,85 @@ def _sync_config_quantization_config_v2(
         }
 
 
+def _commit_staged_v2_dir(
+    stage_dir: Path,
+    out_folder: Path,
+    *,
+    existed: bool,
+    owned_old_files: set[str],
+    unowned_existing: set[str],
+) -> None:
+    """Commit a fully verified staged FITQ 2.0 directory to ``out_folder`` with rollback."""
+    staged_names = {p.name for p in stage_dir.iterdir()}
+    collisions = unowned_existing & staged_names
+    if collisions:
+        raise FitqFormatError(
+            f"{out_folder}: refusing to overwrite unowned file(s) not listed in existing manifest: "
+            f"{sorted(collisions)}"
+        )
+
+    if not existed:
+        stage_dir.rename(out_folder)
+        return
+
+    backup_dir = out_folder.parent / f".{out_folder.name}.backup.{os.getpid()}"
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
+
+    if not unowned_existing:
+        out_folder.rename(backup_dir)
+        try:
+            stage_dir.rename(out_folder)
+        except Exception:
+            if not out_folder.exists() and backup_dir.exists():
+                backup_dir.rename(out_folder)
+            raise
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        return
+
+    # Unowned non-colliding files live alongside the old checkpoint: replace only manifest-owned files.
+    backup_dir.mkdir(parents=False, exist_ok=False)
+    moved_old: list[str] = []
+    moved_new: list[str] = []
+    try:
+        for name in sorted(owned_old_files):
+            src = out_folder / name
+            if src.exists() or src.is_symlink():
+                src.rename(backup_dir / name)
+                moved_old.append(name)
+        for name in sorted(staged_names):
+            (stage_dir / name).rename(out_folder / name)
+            moved_new.append(name)
+    except Exception:
+        for name in reversed(moved_new):
+            p = out_folder / name
+            if p.exists() or p.is_symlink():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        for name in reversed(moved_old):
+            bp = backup_dir / name
+            if bp.exists() or bp.is_symlink():
+                bp.rename(out_folder / name)
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 def _assemble_v2(
     base_manifest: Path,
     engram_manifest: Path,
     args: argparse.Namespace,
+    *,
+    base_requested_shard: str | None = None,
+    engram_requested_shard: str | None = None,
 ) -> int:
     t0 = time.monotonic()
+    if getattr(args, "verify_payloads", False) and getattr(args, "no_verify", False):
+        raise FitqFormatError("cannot combine --verify-payloads with --no-verify")
+
     out_folder = Path(args.out).expanduser().resolve()
     if out_folder.suffix.lower() in (".fitq", ".safetensors", ".json"):
         raise FitqFormatError(
@@ -2213,29 +2400,61 @@ def _assemble_v2(
     if out_folder in (base_folder, eng_folder):
         raise FitqFormatError("output directory must be different from --base and --engram directories")
 
-    # Crash-safe write guard (FORMAT.md §7)
-    if out_folder.exists():
+    # Crash-safe write guard (FORMAT.md §7): require empty/new dir by default; with --force only replace
+    # files strictly owned by a valid existing FITQ 2.0 manifest, never touching unowned user files or FITQ 1.0.
+    out_existed = out_folder.exists()
+    owned_old_files: set[str] = set()
+    unowned_existing: set[str] = set()
+    if out_existed:
         if not out_folder.is_dir():
             raise FitqFormatError(f"{out_folder} exists and is not a directory")
-        existing_live = (
-            (out_folder / MANIFEST_NAME).exists()
-            or any(out_folder.glob(f"*{SAFETENSORS_EXT}"))
-            or any(out_folder.glob(f"*{SAFETENSORS_EXT}.index.json"))
-        )
-        if existing_live and not args.force:
+        existing_entries = list(out_folder.iterdir())
+        if any(p.suffix.lower() == ".fitq" for p in existing_entries):
             raise FitqFormatError(
-                f"{out_folder} already contains a live FITQ 2.0 checkpoint (pass --force to overwrite)"
+                f"{out_folder} contains FITQ 1.0 checkpoint files; refusing to mix FITQ 1.0 and FITQ 2.0"
             )
+        existing_names = {p.name for p in existing_entries}
+        if existing_names:
+            if not args.force:
+                raise FitqFormatError(
+                    f"{out_folder} already exists and is not empty (pass --force to overwrite an existing FITQ 2.0 checkpoint)"
+                )
+            old_man = out_folder / MANIFEST_NAME
+            if not old_man.is_file():
+                raise FitqFormatError(
+                    f"{out_folder}: --force requires an existing FITQ 2.0 {MANIFEST_NAME} to identify owned files"
+                )
+            old_info = read_fitq_v2_manifest(old_man, allow_trim=True, check_shards=False, check_index=False)
+            owned_old_files = {
+                MANIFEST_NAME,
+                "SHA256SUMS.txt",
+                index_name_for_shards_v2(old_info["shards"]),
+            } | {sm["file"] for sm in old_info["shards"]}
+            if isinstance(old_info["meta"].get("source_files"), dict):
+                owned_old_files |= set(old_info["meta"]["source_files"].keys())
+            unowned_existing = existing_names - owned_old_files
 
     print(f"[assemble] Reading FITQ 2.0 base   : {base_folder}")
     base_info = read_fitq_v2_manifest(base_manifest, allow_trim=False, check_shards=True, check_index=True)
+    _check_requested_shard_v2(base_info, base_requested_shard)
     print(f"[assemble] Reading FITQ 2.0 engram : {eng_folder}")
     eng_info = read_fitq_v2_manifest(engram_manifest, allow_trim=False, check_shards=True, check_index=True)
+    _check_requested_shard_v2(eng_info, engram_requested_shard)
 
     base_meta = base_info["meta"]
     eng_meta = eng_info["meta"]
     if base_meta.get("partial") is not None:
         raise FitqFormatError(f"base model is partial ({base_meta.get('partial')!r}); expected a complete model")
+    if eng_meta.get("partial") is not None:
+        raise FitqFormatError(f"engram pack is partial ({eng_meta.get('partial')!r}); expected a complete engram pack")
+
+    base_snapshot = str(base_meta["snapshot"])
+    eng_snapshot = str(eng_meta["snapshot"])
+    if base_snapshot != eng_snapshot:
+        raise FitqFormatError(
+            f"FITQ 2.0 snapshot mismatch: base={base_snapshot!r} vs engram={eng_snapshot!r}"
+        )
+    snapshot = base_snapshot
 
     bm_src = str(base_meta.get("source_model") or "").strip()
     em_src = str(eng_meta.get("source_model") or "").strip()
@@ -2248,71 +2467,87 @@ def _assemble_v2(
     eng_tensors = eng_info["tensors"]
     base_tsha = base_meta["tensor_sha256"]
     eng_tsha = eng_meta["tensor_sha256"]
-    snapshot = str(base_meta["snapshot"])
 
-    # Select table tensors (+ any signs referenced by them) from engram pack
-    selected_eng_set: set[str] = {
+    # Select table tensors from engram pack, then validate collisions strictly by role and shared signs.
+    selected_eng_tables: set[str] = {
         name for name, e in eng_tensors.items() if str(e.get("role", "")) in TABLE_ROLES
     }
-    if not selected_eng_set:
+    if not selected_eng_tables:
         raise FitqFormatError(f"{eng_folder}: contains no tensors with role in {sorted(TABLE_ROLES)}")
-    for tn in list(selected_eng_set):
-        si_ref = eng_tensors[tn].get("sign_in")
-        if isinstance(si_ref, str) and si_ref in eng_tensors:
-            selected_eng_set.add(si_ref)
-    selected_eng = sorted(selected_eng_set)
 
-    # Check collisions with base
     dropped_base: set[str] = set()
-    for tn in selected_eng:
+    for tn in sorted(selected_eng_tables):
         if tn in base_tensors:
+            base_role = str(base_tensors[tn].get("role", ""))
+            if base_role not in TABLE_ROLES:
+                raise FitqFormatError(
+                    f"refusing to replace non-table base tensor {tn!r} (role={base_role!r})"
+                )
             if not args.replace_tables:
                 raise FitqFormatError(
                     f"base model already contains table tensor {tn!r} (pass --replace-tables to replace it)"
                 )
             dropped_base.add(tn)
 
+    selected_eng_set: set[str] = set(selected_eng_tables)
+    eng_sign_refs: set[str] = set()
+    for tn in selected_eng_tables:
+        si_ref = eng_tensors[tn].get("sign_in")
+        if isinstance(si_ref, str) and si_ref in eng_tensors:
+            eng_sign_refs.add(si_ref)
+
+    for sn in sorted(eng_sign_refs):
+        if sn in base_tensors:
+            base_rec_cmp = {k: v for k, v in base_tensors[sn].items() if k != "shard"}
+            eng_rec_cmp = {k: v for k, v in eng_tensors[sn].items() if k != "shard"}
+            if (
+                base_tensors[sn].get("kind") == "signs"
+                and eng_tensors[sn].get("kind") == "signs"
+                and base_rec_cmp == eng_rec_cmp
+                and base_tsha[sn] == eng_tsha[sn]
+            ):
+                # Identical shared sign tensor already present in base: reuse it without duplicating.
+                continue
+            kept_refs = [
+                k for k, v in sorted(base_tensors.items())
+                if k not in dropped_base and (v.get("sign_in") == sn or v.get("sign_out") == sn)
+            ]
+            if kept_refs or base_tensors[sn].get("kind") != "signs" or not args.replace_tables:
+                raise FitqFormatError(
+                    f"sign tensor {sn!r} conflicts with existing base tensor"
+                    + (f" (referenced by {kept_refs[:3]})" if kept_refs else "")
+                )
+            dropped_base.add(sn)
+            selected_eng_set.add(sn)
+        else:
+            selected_eng_set.add(sn)
+    selected_eng = sorted(selected_eng_set)
+
     # Plan output shards: untouched shards are zero-copy linked/copied; mixed shards are repacked.
-    base_by_shard: list[list[str]] = [[] for _ in range(len(base_info["shards"]))]
-    for tn in sorted(base_tensors):
-        base_by_shard[base_tensors[tn]["shard"]].append(tn)
+    def _collect_shard_ops(origin: str, info: dict[str, Any], keep_pred: Any) -> list[dict[str, Any]]:
+        by_shard: list[list[str]] = [[] for _ in range(len(info["shards"]))]
+        for tn in sorted(info["tensors"]):
+            by_shard[info["tensors"][tn]["shard"]].append(tn)
+        ops: list[dict[str, Any]] = []
+        for si, sm in enumerate(info["shards"]):
+            all_in_shard = by_shard[si]
+            kept = [tn for tn in all_in_shard if keep_pred(tn)]
+            if not kept:
+                continue
+            ops.append(
+                {
+                    "origin": origin,
+                    "src_info": info,
+                    "src_shard_meta": sm,
+                    "src_path": info["folder"] / sm["file"],
+                    "kept_tensors": kept,
+                    "whole_shard": len(kept) == len(all_in_shard),
+                }
+            )
+        return ops
 
-    eng_by_shard: list[list[str]] = [[] for _ in range(len(eng_info["shards"]))]
-    for tn in sorted(eng_tensors):
-        eng_by_shard[eng_tensors[tn]["shard"]].append(tn)
-
-    shard_ops: list[dict[str, Any]] = []
-    for si, sm in enumerate(base_info["shards"]):
-        all_in_shard = base_by_shard[si]
-        kept = [tn for tn in all_in_shard if tn not in dropped_base]
-        if not kept:
-            continue
-        shard_ops.append(
-            {
-                "origin": "base",
-                "src_info": base_info,
-                "src_shard_meta": sm,
-                "src_path": base_folder / sm["file"],
-                "kept_tensors": kept,
-                "whole_shard": len(kept) == len(all_in_shard),
-            }
-        )
-
-    for si, sm in enumerate(eng_info["shards"]):
-        all_in_shard = eng_by_shard[si]
-        kept = [tn for tn in all_in_shard if tn in selected_eng_set]
-        if not kept:
-            continue
-        shard_ops.append(
-            {
-                "origin": "engram",
-                "src_info": eng_info,
-                "src_shard_meta": sm,
-                "src_path": eng_folder / sm["file"],
-                "kept_tensors": kept,
-                "whole_shard": len(kept) == len(all_in_shard),
-            }
-        )
+    shard_ops = _collect_shard_ops("base", base_info, lambda tn: tn not in dropped_base)
+    shard_ops.extend(_collect_shard_ops("engram", eng_info, lambda tn: tn in selected_eng_set))
 
     if not shard_ops:
         raise FitqFormatError("internal: assembled model has zero shards")
@@ -2320,185 +2555,207 @@ def _assemble_v2(
     n_shards = len(shard_ops)
     link_mode = str(getattr(args, "link_mode", "auto"))
 
-    # Check disk space only for bytes we will actually write (copied or repacked shards)
-    out_folder.mkdir(parents=True, exist_ok=True)
-    bytes_to_write = 0
-    for op in shard_ops:
-        if not op["whole_shard"] or link_mode == "copy":
-            bytes_to_write += int(op["src_shard_meta"]["bytes"])
-    if bytes_to_write > 0:
-        free_b = shutil.disk_usage(str(out_folder)).free
-        if free_b < bytes_to_write + (64 << 20):
-            raise FitqFormatError(
-                f"insufficient free disk space on {out_folder}: need {_fmt_bytes(bytes_to_write)}, free {_fmt_bytes(free_b)}"
-            )
-
-    # Check base source_files exist before modifying output
-    if isinstance(base_meta.get("source_files"), dict):
-        for sf_name, sf_ent in sorted(base_meta["source_files"].items()):
+    # Verify base source_files exist AND match manifest bytes + SHA-256 before staging or modifying config.json
+    base_sf_meta = base_meta.get("source_files") if isinstance(base_meta.get("source_files"), dict) else None
+    if base_sf_meta is not None:
+        for sf_name, sf_ent in sorted(base_sf_meta.items()):
             sf_p = base_folder / sf_name
             if not sf_p.is_file():
                 raise FitqFormatError(f"{base_folder}: missing source_file {sf_name!r} listed in base manifest")
             if sf_p.stat().st_size != int(sf_ent["bytes"]):
                 raise FitqFormatError(f"{base_folder}: source_file {sf_name!r} size mismatch vs base manifest")
+            got_sf_sha = _file_sha256(sf_p)
+            if got_sf_sha != str(sf_ent["sha256"]):
+                raise FitqFormatError(
+                    f"{base_folder}: source_file {sf_name!r} SHA-256 mismatch vs base manifest "
+                    f"({got_sf_sha[:16]} != {str(sf_ent['sha256'])[:16]})"
+                )
 
-    out_shards_meta: list[dict[str, Any]] = []
-    merged_tensors: dict[str, dict[str, Any]] = {}
-    merged_tsha: dict[str, str] = {}
-    weight_map: dict[str, str] = {}
-    total_payload_bytes = 0
-    mode_counts: dict[str, int] = {}
-    new_shard_names: set[str] = set()
-
-    for out_si, op in enumerate(shard_ops):
-        out_fname = (
-            SAFETENSORS_SINGLE_NAME
-            if n_shards == 1
-            else f"model-{out_si + 1:05d}-of-{n_shards:05d}{SAFETENSORS_EXT}"
-        )
-        new_shard_names.add(out_fname)
-        dst_path = out_folder / out_fname
-        src_sm = op["src_shard_meta"]
-        src_info = op["src_info"]
-
+    # Check disk space for bytes we will actually write (copied shards + kept payload of repacked shards)
+    out_folder.parent.mkdir(parents=True, exist_ok=True)
+    bytes_to_write = 0
+    for op in shard_ops:
         if op["whole_shard"]:
-            eff_mode = _place_shard_file(
-                op["src_path"],
-                dst_path,
-                link_mode,
-                str(src_sm["sha256"]),
-                verify_copy=not args.no_verify,
-            )
-            mode_counts[eff_mode] = mode_counts.get(eff_mode, 0) + 1
-            new_sm: dict[str, Any] = {
-                "file": out_fname,
-                "bytes": int(src_sm["bytes"]),
-                "data_offset": int(src_sm["data_offset"]),
-                "sha256": str(src_sm["sha256"]),
-            }
-            if "group" in src_sm:
-                new_sm["group"] = src_sm["group"]
-            out_shards_meta.append(new_sm)
+            if link_mode == "copy":
+                bytes_to_write += int(op["src_shard_meta"]["bytes"])
         else:
-            new_sm = _repack_mixed_shard_v2(
-                op["src_path"],
-                dst_path,
-                op["kept_tensors"],
-                src_info["tensors"],
-                src_info["part_locs"],
-                src_info["meta"]["tensor_sha256"],
-                snapshot=snapshot,
-                group=src_sm.get("group"),
-                do_verify=not args.no_verify,
+            src_locs = op["src_info"]["part_locs"]
+            kept_b = sum(
+                int(loc[2]) for tn in op["kept_tensors"] for loc in src_locs[tn].values()
             )
-            mode_counts["repacked"] = mode_counts.get("repacked", 0) + 1
-            out_shards_meta.append(new_sm)
+            bytes_to_write += ((kept_b + SHARD_ALIGN_V2 + SHARD_ALIGN_V2 - 1) // SHARD_ALIGN_V2) * SHARD_ALIGN_V2
+    if bytes_to_write > 0:
+        free_b = shutil.disk_usage(str(out_folder.parent)).free
+        if free_b < bytes_to_write + (64 << 20):
+            raise FitqFormatError(
+                f"insufficient free disk space on {out_folder.parent}: need {_fmt_bytes(bytes_to_write)}, free {_fmt_bytes(free_b)}"
+            )
 
-        src_tensors = src_info["tensors"]
-        src_tsha = src_info["meta"]["tensor_sha256"]
-        src_locs = src_info["part_locs"]
-        for tn in op["kept_tensors"]:
-            rec = dict(src_tensors[tn])
-            rec["parts"] = dict(rec["parts"])
-            rec["shard"] = out_si
-            merged_tensors[tn] = rec
-            merged_tsha[tn] = str(src_tsha[tn])
-            for pn, st_name in rec["parts"].items():
-                if st_name in weight_map:
-                    raise FitqFormatError(f"duplicate safetensors key {st_name!r}")
-                weight_map[st_name] = out_fname
-                total_payload_bytes += int(src_locs[tn][pn][2])
+    stage_dir = out_folder.parent / f".{out_folder.name}.stage.{os.getpid()}"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=False, exist_ok=False)
 
-    # Remove any leftover old shards/indexes only AFTER all new shards succeeded
-    if args.force:
-        idx_name_final = index_name_for_shards_v2(out_shards_meta)
-        for stale in out_folder.glob(f"*{SAFETENSORS_EXT}"):
-            if stale.name not in new_shard_names and (stale.is_file() or stale.is_symlink()):
-                stale.unlink()
-        for stale_idx in out_folder.glob(f"*{SAFETENSORS_EXT}.index.json"):
-            if stale_idx.name != idx_name_final and (stale_idx.is_file() or stale_idx.is_symlink()):
-                stale_idx.unlink()
+    try:
+        out_shards_meta: list[dict[str, Any]] = []
+        merged_tensors: dict[str, dict[str, Any]] = {}
+        merged_tsha: dict[str, str] = {}
+        weight_map: dict[str, str] = {}
+        total_payload_bytes = 0
+        mode_counts: dict[str, int] = {}
 
-    # Copy base sidecars / source_files (excluding weights, manifest, index, SHA256SUMS.txt)
-    copied_sidecars = 0
-    skip_names = {
-        MANIFEST_NAME,
-        "SHA256SUMS.txt",
-        index_name_for_shards_v2(base_info["shards"]),
-    }
-    for sm in base_info["shards"]:
-        skip_names.add(sm["file"])
-    for item in sorted(base_folder.iterdir()):
-        if item.name in skip_names or item.name.startswith(".") or not item.is_file():
-            continue
-        if item.name.endswith(SAFETENSORS_EXT) or item.name.endswith(SAFETENSORS_EXT + ".index.json"):
-            continue
-        shutil.copy2(item, out_folder / item.name)
-        copied_sidecars += 1
+        for out_si, op in enumerate(shard_ops):
+            out_fname = (
+                SAFETENSORS_SINGLE_NAME
+                if n_shards == 1
+                else f"model-{out_si + 1:05d}-of-{n_shards:05d}{SAFETENSORS_EXT}"
+            )
+            dst_path = stage_dir / out_fname
+            src_sm = op["src_shard_meta"]
+            src_info = op["src_info"]
 
-    # Merge manifest metadata
-    merged_meta = dict(base_meta)
-    merged_meta["partial"] = None
-    merged_meta.pop("trim", None)
-    if isinstance(merged_meta.get("source_files"), dict):
-        merged_meta["source_files"] = {k: dict(v) for k, v in merged_meta["source_files"].items()}
+            if op["whole_shard"]:
+                eff_mode = _place_shard_file(
+                    op["src_path"],
+                    dst_path,
+                    link_mode,
+                    str(src_sm["sha256"]),
+                    verify_copy=not args.no_verify,
+                )
+                mode_counts[eff_mode] = mode_counts.get(eff_mode, 0) + 1
+                new_sm: dict[str, Any] = {
+                    "file": out_fname,
+                    "bytes": int(src_sm["bytes"]),
+                    "data_offset": int(src_sm["data_offset"]),
+                    "sha256": str(src_sm["sha256"]),
+                }
+                if "group" in src_sm:
+                    new_sm["group"] = src_sm["group"]
+                out_shards_meta.append(new_sm)
+            else:
+                new_sm = _repack_mixed_shard_v2(
+                    op["src_path"],
+                    dst_path,
+                    op["kept_tensors"],
+                    src_info["tensors"],
+                    src_info["part_locs"],
+                    src_info["meta"]["tensor_sha256"],
+                    snapshot=snapshot,
+                    group=src_sm.get("group"),
+                    do_verify=not args.no_verify,
+                )
+                mode_counts["repacked"] = mode_counts.get("repacked", 0) + 1
+                out_shards_meta.append(new_sm)
 
-    eng_codes = {str(eng_tensors[n]["code"]) for n in selected_eng if eng_tensors[n].get("code")}
-    eng_kinds = {str(eng_tensors[n]["kind"]) for n in selected_eng}
-    if len(eng_codes) == 1:
-        merged_meta["table"] = next(iter(eng_codes))
-    elif len(eng_kinds) == 1:
-        merged_meta["table"] = next(iter(eng_kinds))
-    if eng_meta.get("table"):
-        merged_meta["table"] = eng_meta["table"]
+            src_tensors = src_info["tensors"]
+            src_tsha = src_info["meta"]["tensor_sha256"]
+            src_locs = src_info["part_locs"]
+            for tn in op["kept_tensors"]:
+                rec = dict(src_tensors[tn])
+                rec["parts"] = dict(rec["parts"])
+                rec["shard"] = out_si
+                merged_tensors[tn] = rec
+                merged_tsha[tn] = str(src_tsha[tn])
+                for pn, st_name in rec["parts"].items():
+                    if st_name in weight_map:
+                        raise FitqFormatError(f"duplicate safetensors key {st_name!r}")
+                    weight_map[st_name] = out_fname
+                    total_payload_bytes += int(src_locs[tn][pn][2])
 
-    # Ensure config.json quantization_config matches FITQ 2.0 (updating source_files if modified)
-    _sync_config_quantization_config_v2(out_folder / "config.json", snapshot, merged_meta.get("source_files"))
+        # Explicitly copy all manifest-listed source_files (including dotfiles like .gitattributes),
+        # plus any additional non-hidden companion files from base_folder.
+        copied_sidecar_names: set[str] = set()
+        if base_sf_meta is not None:
+            for sf_name in sorted(base_sf_meta):
+                shutil.copy2(base_folder / sf_name, stage_dir / sf_name)
+                copied_sidecar_names.add(sf_name)
 
-    # Write model.safetensors.index.json atomically
-    idx_name = index_name_for_shards_v2(out_shards_meta)
-    idx_bytes = build_safetensors_index_v2(weight_map, total_payload_bytes, snapshot=snapshot)
-    idx_path = out_folder / idx_name
-    tmp_idx = out_folder / f".{idx_name}.tmp"
-    tmp_idx.write_bytes(idx_bytes)
-    os.replace(tmp_idx, idx_path)
+        skip_names = {
+            MANIFEST_NAME,
+            "SHA256SUMS.txt",
+            index_name_for_shards_v2(base_info["shards"]),
+        } | copied_sidecar_names
+        for sm in base_info["shards"]:
+            skip_names.add(sm["file"])
+        for item in sorted(base_folder.iterdir()):
+            if item.name in skip_names or item.name.startswith(".") or not item.is_file():
+                continue
+            if (
+                item.name.endswith(SAFETENSORS_EXT)
+                or item.name.endswith(SAFETENSORS_EXT + ".index.json")
+                or item.suffix.lower() == ".fitq"
+            ):
+                continue
+            shutil.copy2(item, stage_dir / item.name)
+            copied_sidecar_names.add(item.name)
+        copied_sidecars = len(copied_sidecar_names)
 
-    # Build and write canonical fitq_manifest.json atomically
-    manifest_bytes, manifest_doc = build_manifest_v2(merged_tensors, merged_tsha, out_shards_meta, merged_meta)
-    out_manifest_path = out_folder / MANIFEST_NAME
-    tmp_man = out_folder / f".{MANIFEST_NAME}.tmp"
-    tmp_man.write_bytes(manifest_bytes)
-    os.replace(tmp_man, out_manifest_path)
+        # Merge manifest metadata
+        merged_meta = dict(base_meta)
+        merged_meta["partial"] = None
+        merged_meta.pop("trim", None)
+        if isinstance(merged_meta.get("source_files"), dict):
+            merged_meta["source_files"] = {k: dict(v) for k, v in merged_meta["source_files"].items()}
+        if "required_features" in base_meta or "required_features" in eng_meta:
+            rf = sorted(set(base_meta.get("required_features") or []) | set(eng_meta.get("required_features") or []))
+            if rf:
+                merged_meta["required_features"] = rf
 
-    # Round-trip structural + alignment + index check (< 10ms)
-    out_info = read_fitq_v2_manifest(out_manifest_path, allow_trim=False, check_shards=True, check_index=True)
+        eng_codes = {str(eng_tensors[n]["code"]) for n in selected_eng if eng_tensors[n].get("code")}
+        eng_kinds = {str(eng_tensors[n]["kind"]) for n in selected_eng}
+        if len(eng_codes) == 1:
+            merged_meta["table"] = next(iter(eng_codes))
+        elif len(eng_kinds) == 1:
+            merged_meta["table"] = next(iter(eng_kinds))
+        if eng_meta.get("table"):
+            merged_meta["table"] = eng_meta["table"]
 
-    # Optional full byte-level payload SHA-256 verification (instant on small tests, opt-in via --verify-payloads)
-    if getattr(args, "verify_payloads", False) and not args.no_verify:
-        _verify_v2_payloads(out_info, quiet=False)
+        # Ensure config.json quantization_config matches FITQ 2.0 (updating source_files if modified)
+        _sync_config_quantization_config_v2(stage_dir / "config.json", snapshot, merged_meta.get("source_files"))
 
-    # Write SHA256SUMS.txt using verified/manifest digests (zero extra disk reads on linked shards)
-    sums_lines: list[str] = [
-        f"{hashlib.sha256(manifest_bytes).hexdigest()}  {MANIFEST_NAME}",
-        f"{hashlib.sha256(idx_bytes).hexdigest()}  {idx_name}",
-    ]
-    for sm in out_shards_meta:
-        sums_lines.append(f"{sm['sha256']}  {sm['file']}")
-    shard_names = {sm["file"] for sm in out_shards_meta}
-    sf_meta = merged_meta.get("source_files") if isinstance(merged_meta.get("source_files"), dict) else {}
-    for item in sorted(out_folder.iterdir()):
-        if (
-            item.name in (MANIFEST_NAME, idx_name, "SHA256SUMS.txt")
-            or item.name in shard_names
-            or item.name.startswith(".")
-            or not item.is_file()
-        ):
-            continue
-        if item.name in sf_meta and "sha256" in sf_meta[item.name]:
-            sums_lines.append(f"{sf_meta[item.name]['sha256']}  {item.name}")
-        else:
-            sums_lines.append(f"{_file_sha256(item)}  {item.name}")
-    (out_folder / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+        # Write model.safetensors.index.json
+        idx_name = index_name_for_shards_v2(out_shards_meta)
+        idx_bytes = build_safetensors_index_v2(weight_map, total_payload_bytes, snapshot=snapshot)
+        (stage_dir / idx_name).write_bytes(idx_bytes)
+
+        # Build and write canonical fitq_manifest.json
+        manifest_bytes, manifest_doc = build_manifest_v2(merged_tensors, merged_tsha, out_shards_meta, merged_meta)
+        stage_manifest_path = stage_dir / MANIFEST_NAME
+        stage_manifest_path.write_bytes(manifest_bytes)
+
+        # Round-trip structural + alignment + index check inside staging dir before touching out_folder
+        out_info = read_fitq_v2_manifest(stage_manifest_path, allow_trim=False, check_shards=True, check_index=True)
+
+        # Optional full byte-level payload SHA-256 verification before committing
+        if getattr(args, "verify_payloads", False):
+            _verify_v2_payloads(out_info, quiet=False)
+
+        # Write SHA256SUMS.txt covering manifest, index, shards, and all copied sidecars/source_files
+        sums_lines: list[str] = [
+            f"{hashlib.sha256(manifest_bytes).hexdigest()}  {MANIFEST_NAME}",
+            f"{hashlib.sha256(idx_bytes).hexdigest()}  {idx_name}",
+        ]
+        for sm in out_shards_meta:
+            sums_lines.append(f"{sm['sha256']}  {sm['file']}")
+        sf_meta = merged_meta.get("source_files") if isinstance(merged_meta.get("source_files"), dict) else {}
+        for name in sorted(copied_sidecar_names):
+            if name in sf_meta and "sha256" in sf_meta[name]:
+                sums_lines.append(f"{sf_meta[name]['sha256']}  {name}")
+            else:
+                sums_lines.append(f"{_file_sha256(stage_dir / name)}  {name}")
+        (stage_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+        # Atomically/reversibly commit staged directory to out_folder
+        _commit_staged_v2_dir(
+            stage_dir,
+            out_folder,
+            existed=out_existed,
+            owned_old_files=owned_old_files,
+            unowned_existing=unowned_existing,
+        )
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     dt = max(time.monotonic() - t0, 1e-6)
     total_shard_bytes = sum(int(sm["bytes"]) for sm in out_shards_meta)
@@ -2519,29 +2776,44 @@ def _assemble_v2(
 # =============================================================================
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    ver, target_file, _ = detect_fitq_target(Path(args.target))
+    target_path = Path(args.target)
+    ver, target_file, _ = detect_fitq_target(target_path)
     if ver == FORMAT_VERSION_20:
-        return _inspect_v2(target_file)
+        return _inspect_v2(target_file, requested_shard=_requested_shard_name(target_path))
     return _inspect_v1(target_file)
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    ver, target_file, folder = detect_fitq_target(Path(args.target))
+    target_path = Path(args.target)
+    ver, target_file, folder = detect_fitq_target(target_path)
     if ver == FORMAT_VERSION_20:
-        return _verify_v2(target_file, fast=bool(args.fast), allow_trim=bool(getattr(args, "allow_trim", False)))
+        return _verify_v2(
+            target_file,
+            fast=bool(args.fast),
+            allow_trim=bool(getattr(args, "allow_trim", False)),
+            requested_shard=_requested_shard_name(target_path),
+        )
     return _verify_v1(target_file, folder, fast=bool(args.fast))
 
 
 def cmd_assemble(args: argparse.Namespace) -> int:
-    base_ver, base_target, base_folder = detect_fitq_target(Path(args.base))
-    eng_ver, eng_target, _ = detect_fitq_target(Path(args.engram))
+    base_path = Path(args.base)
+    eng_path = Path(args.engram)
+    base_ver, base_target, base_folder = detect_fitq_target(base_path)
+    eng_ver, eng_target, _ = detect_fitq_target(eng_path)
     if base_ver != eng_ver:
         raise FitqFormatError(
             f"container version mismatch: --base is FITQ {base_ver}.0 ({base_target}) "
             f"but --engram is FITQ {eng_ver}.0 ({eng_target}); cannot mix FITQ 1.0 and FITQ 2.0"
         )
     if base_ver == FORMAT_VERSION_20:
-        return _assemble_v2(base_target, eng_target, args)
+        return _assemble_v2(
+            base_target,
+            eng_target,
+            args,
+            base_requested_shard=_requested_shard_name(base_path),
+            engram_requested_shard=_requested_shard_name(eng_path),
+        )
     return _assemble_v1(base_target, base_folder, eng_target, args)
 
 
@@ -2565,12 +2837,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="FITQ 2.0 shard placement mode (default: auto = zero-copy link with copy fallback)",
     )
-    pa.add_argument(
+    vg = pa.add_mutually_exclusive_group()
+    vg.add_argument(
         "--verify-payloads",
         action="store_true",
         help="FITQ 2.0: also run full byte-level shard/tensor SHA-256 verification after zero-copy linking",
     )
-    pa.add_argument("--no-verify", action="store_true", help="Skip per-tensor SHA-256 verification while copying/repacking")
+    vg.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Skip per-tensor SHA-256 verification while copying/repacking",
+    )
     pa.add_argument("--replace-tables", action="store_true", help="Replace existing table tensors if present in --base")
     pa.add_argument("--allow-mismatch", action="store_true", help="Allow assembling even if meta.source_model differs")
     pa.add_argument("--force", action="store_true", help="Overwrite existing output checkpoint")

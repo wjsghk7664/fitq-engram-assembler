@@ -46,32 +46,32 @@ python fitq_assemble.py assemble \
   --out ./ds-2.0bpw-full
 ```
 
-FITQ 2.0에서는 변경되지 않은 `.safetensors` 샤드를 `--out`에 배치하는 방식을 명시적으로 선택할 수 있습니다:
+FITQ 2.0에서는 새 `--out` 디렉터리로 조립할 때 `--link-mode` 방식을 하나 선택해 명시할 수 있습니다(아래 예시는 상호 대안입니다):
 
 ```bash
 # 기본값: 제로카피 링크 (POSIX는 symlink, Windows는 hardlink 우선, 필요 시 자동 copy 폴백)
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode auto
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-full --link-mode auto
 
-# 명시적 모드 지정: symlink | hardlink | copy
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode symlink
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode hardlink
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode copy
+# 명시적 대안 (택 1): symlink | hardlink | copy
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-sym --link-mode symlink
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-hl --link-mode hardlink
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-copy --link-mode copy
 ```
 
-- **FITQ 2.0 출력** (`./full-v2`): 표준 번호가 재부여된 `model-0000k-of-0000n.safetensors` 샤드, `model.safetensors.index.json`(`weight_map` + `metadata.total_size`), 서명된 정규 `fitq_manifest.json`, `quantization_config`가 포함된 `config.json`, 토크나이저/부속 파일 및 `SHA256SUMS.txt`.
+- **FITQ 2.0 출력** (`./ds-2.0bpw-full`): 표준 번호가 재부여된 `model-0000k-of-0000n.safetensors` 샤드, `model.safetensors.index.json`(`weight_map` + `metadata.total_size`), 서명된 정규 `fitq_manifest.json`, `quantization_config`가 포함된 `config.json`, 토크나이저/부속 파일 및 `SHA256SUMS.txt`.
 - **FITQ 1.0 출력** (`./ds-2.0bpw-full`): `model.fitq`, `model.fitq.sha256`, `SHA256SUMS.txt`, `config.json`, `tokenizer.json`, `fitq_stats.json` 등.
 
 ### 3. FITQ 1.0 / FITQ 2.0 모델 점검 및 암호학적 무결성 검증
 
 ```bash
 # 빠른 메타데이터, 샤드 구성 및 Engram 포함 여부 점검 (v1/v2 자동 감지)
-python fitq_assemble.py inspect ./full-v2
+python fitq_assemble.py inspect ./ds-2.0bpw-full
 
 # 전체 암호학적 무결성 검증 (매니페스트/헤더 서명 + weights_sha256 + 모든 샤드·텐서 SHA-256 + 정렬 + 값 불변식)
-python fitq_assemble.py verify ./full-v2
+python fitq_assemble.py verify ./ds-2.0bpw-full
 
 # 빠른 매니페스트/헤더 + 정렬 + 인덱스 검증 (전체 페이로드 해싱 생략)
-python fitq_assemble.py verify ./full-v2 --fast
+python fitq_assemble.py verify ./ds-2.0bpw-full --fast
 ```
 
 ---

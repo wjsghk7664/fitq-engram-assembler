@@ -46,32 +46,32 @@ python fitq_assemble.py assemble \
   --out ./ds-2.0bpw-full
 ```
 
-FITQ 2.0 では、変更のない `.safetensors` シャードを `--out` へ配置する方法を明示的に選択できます:
+FITQ 2.0 では、新しい `--out` ディレクトリへ結合する際に `--link-mode` を 1 つ明示選択できます（以下のコマンドは相互に排他的な選択肢です）:
 
 ```bash
 # デフォルト: ゼロコピーリンク (POSIX は symlink、Windows は hardlink 優先、必要時は自動で copy にフォールバック)
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode auto
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-full --link-mode auto
 
-# 明示モード指定: symlink | hardlink | copy
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode symlink
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode hardlink
-python fitq_assemble.py assemble --base ./base-v2 --engram ./engram-v2 --out ./full-v2 --link-mode copy
+# 明示モードの選択肢 (いずれか 1 つ): symlink | hardlink | copy
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-sym --link-mode symlink
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-hl --link-mode hardlink
+python fitq_assemble.py assemble --base ./ds-2.0bpw --engram ./ds-engram-4bpw --out ./ds-2.0bpw-copy --link-mode copy
 ```
 
-- **FITQ 2.0 出力**（`./full-v2`）: 連番を再付与した `model-0000k-of-0000n.safetensors` シャード、`model.safetensors.index.json`（`weight_map` + `metadata.total_size`）、署名済みの正規 `fitq_manifest.json`、`quantization_config` を備えた `config.json`、トークナイザ/サイドカーファイル、および `SHA256SUMS.txt`。
+- **FITQ 2.0 出力**（`./ds-2.0bpw-full`）: 連番を再付与した `model-0000k-of-0000n.safetensors` シャード、`model.safetensors.index.json`（`weight_map` + `metadata.total_size`）、署名済みの正規 `fitq_manifest.json`、`quantization_config` を備えた `config.json`、トークナイザ/サイドカーファイル、および `SHA256SUMS.txt`。
 - **FITQ 1.0 出力**（`./ds-2.0bpw-full`）: `model.fitq`、`model.fitq.sha256`、`SHA256SUMS.txt`、`config.json`、`tokenizer.json`、`fitq_stats.json` など。
 
 ### 3. 任意の FITQ 1.0 / FITQ 2.0 モデルの検査・検証
 
 ```bash
 # メタデータ、シャード構成、Engram 状態の高速検査 (v1/v2 自動検出)
-python fitq_assemble.py inspect ./full-v2
+python fitq_assemble.py inspect ./ds-2.0bpw-full
 
 # 完全な暗号学的検証 (マニフェスト/ヘッダー署名 + weights_sha256 + 全シャード・全テンソル SHA-256 + アライメント + 値不変条件)
-python fitq_assemble.py verify ./full-v2
+python fitq_assemble.py verify ./ds-2.0bpw-full
 
 # 高速なマニフェスト/ヘッダー・アライメント・インデックス検証 (フルペイロードのハッシュ計算を省略)
-python fitq_assemble.py verify ./full-v2 --fast
+python fitq_assemble.py verify ./ds-2.0bpw-full --fast
 ```
 
 ---

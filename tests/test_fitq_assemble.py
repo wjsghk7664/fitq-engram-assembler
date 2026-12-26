@@ -324,7 +324,7 @@ def _make_config_bytes(with_qc: bool = True, snapshot: str = "2.0") -> bytes:
 
 class TestFitq10Regression(unittest.TestCase):
     def setUp(self) -> None:
-        self._td = tempfile.TemporaryDirectory(dir=str(REPO_ROOT.parent / "scratch"))
+        self._td = tempfile.TemporaryDirectory()
         self.root = Path(self._td.name)
 
     def tearDown(self) -> None:
@@ -377,7 +377,7 @@ class TestFitq10Regression(unittest.TestCase):
 
 class TestFitq20SpecAndAssembler(unittest.TestCase):
     def setUp(self) -> None:
-        self._td = tempfile.TemporaryDirectory(dir=str(REPO_ROOT.parent / "scratch"))
+        self._td = tempfile.TemporaryDirectory()
         self.root = Path(self._td.name)
 
     def tearDown(self) -> None:
@@ -795,18 +795,175 @@ class TestFitq20SpecAndAssembler(unittest.TestCase):
         with self.assertRaisesRegex(fa.FitqFormatError, "non-zero coarse pad bits"):
             fa._verify_v2(d_pad / fa.MANIFEST_NAME, fast=False)
 
-        # 3. Verify fitq_assemble.py uses strictly stdlib imports (zero third-party dependencies)
+        # 3. Verify fitq_assemble.py uses strictly stdlib imports (Python 3.9+ compatible)
         import ast
+        import importlib.util
+        import sysconfig
+
         tree = ast.parse((REPO_ROOT / "fitq_assemble.py").read_text(encoding="utf-8"))
-        stdlib_names = getattr(sys, "stdlib_module_names", set())
+        stdlib_names = getattr(sys, "stdlib_module_names", None)
+        stdlib_root = Path(sysconfig.get_paths()["stdlib"]).resolve()
+
+        def _is_stdlib_module(top: str) -> bool:
+            if stdlib_names is not None:
+                return top in stdlib_names
+            if top in sys.builtin_module_names:
+                return True
+            spec = importlib.util.find_spec(top)
+            if spec is None or not spec.origin:
+                return False
+            if spec.origin in ("built-in", "frozen"):
+                return True
+            origin_p = Path(spec.origin).resolve()
+            return stdlib_root in origin_p.parents and "site-packages" not in origin_p.parts
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".")[0]
-                    self.assertIn(top, stdlib_names, f"non-stdlib import {top!r} in fitq_assemble.py")
+                    self.assertTrue(_is_stdlib_module(top), f"non-stdlib import {top!r} in fitq_assemble.py")
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".")[0]
-                self.assertIn(top, stdlib_names, f"non-stdlib import {top!r} in fitq_assemble.py")
+                self.assertTrue(_is_stdlib_module(top), f"non-stdlib import {top!r} in fitq_assemble.py")
+
+    def test_v2_review_gate_safety_and_integrity_regressions(self) -> None:
+        base_dir, eng_dir = self._build_v2_base_and_engram()
+
+        # 1. P0 #1: non-empty folder refused without --force; --force preserves unowned files & refuses collision
+        non_empty = self.root / "non_empty_out"
+        non_empty.mkdir()
+        (non_empty / "config.json").write_text('{"keep":true}\n', encoding="utf-8")
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dir), "--out", str(non_empty)]),
+            0,
+        )
+        self.assertEqual((non_empty / "config.json").read_text(encoding="utf-8"), '{"keep":true}\n')
+
+        out_live = self.root / "out_force_safe"
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dir), "--out", str(out_live), "--link-mode", "copy"]),
+            0,
+        )
+        # User puts unrelated adapter safetensors + index into out_live -> --force MUST preserve both!
+        user_st = out_live / "adapter_model.safetensors"
+        user_idx = out_live / "adapter_model.safetensors.index.json"
+        user_st.write_bytes(b"USER_ADAPTER_BYTES")
+        user_idx.write_text('{"adapter":true}\n', encoding="utf-8")
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dir), "--out", str(out_live), "--link-mode", "copy", "--force"]),
+            0,
+        )
+        self.assertEqual(user_st.read_bytes(), b"USER_ADAPTER_BYTES")
+        self.assertEqual(user_idx.read_text(encoding="utf-8"), '{"adapter":true}\n')
+        self.assertEqual(fa.main(["verify", str(out_live)]), 0)
+
+        # 2. P1 #1: failed --force --link-mode copy mid-stream leaves existing checkpoint completely intact
+        bad_eng = self.root / "bad_eng_copy"
+        import shutil
+        shutil.copytree(eng_dir, bad_eng)
+        eng_shard = bad_eng / "model.safetensors"
+        bdata = bytearray(eng_shard.read_bytes())
+        bdata[-1] ^= 0xFF
+        eng_shard.write_bytes(bytes(bdata))
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(bad_eng), "--out", str(out_live), "--link-mode", "copy", "--force"]),
+            0,
+        )
+        self.assertEqual(fa.main(["verify", str(out_live)]), 0)
+
+        # 3. P1 #2: refuse mixing FITQ 1.0 and FITQ 2.0 in same output directory
+        v1_out = self.root / "v1_dir"
+        v1_out.mkdir()
+        (v1_out / "model.fitq").write_bytes(b"FITQ")
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dir), "--out", str(v1_out), "--force"]),
+            0,
+        )
+
+        # 4. P1 #3: tampered base source_file (config.json) MUST fail assemble even if quantization_config absent;
+        #    and dotfile source_files (e.g. .gitattributes) MUST be copied and verified.
+        base_e, base_p = _sample_v2_base_parts()
+        base_dot = self.root / "base_with_dot"
+        _write_v2_checkpoint(
+            base_dot,
+            shard_bins=[("all", sorted(base_e))],
+            entries=base_e,
+            payloads=base_p,
+            companions={
+                "config.json": _make_config_bytes(with_qc=False),
+                ".gitattributes": b"*.safetensors filter=lfs diff=lfs merge=lfs -text\n",
+            },
+        )
+        out_dot = self.root / "out_dot"
+        self.assertEqual(
+            fa.main(["assemble", "--base", str(base_dot), "--engram", str(eng_dir), "--out", str(out_dot)]),
+            0,
+        )
+        self.assertTrue((out_dot / ".gitattributes").is_file())
+        self.assertEqual(fa.main(["verify", str(out_dot)]), 0)
+
+        # Now tamper config.json (same byte length: 32 -> 33) -> assemble MUST refuse!
+        cfg_p = base_dot / "config.json"
+        cfg_p.write_text(cfg_p.read_text(encoding="utf-8").replace("32", "33", 1), encoding="utf-8")
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(base_dot), "--engram", str(eng_dir), "--out", str(self.root / "out_tampered")]),
+            0,
+        )
+
+        # 5. P1 #4: --replace-tables refuses replacing non-table base tensor (e.g. embed) or conflicting shared sign
+        eng_e, eng_p = _sample_v2_engram_parts()
+        eng_bad_role = self.root / "eng_collide_embed"
+        bad_e = {"model.embed_tokens.weight": dict(eng_e["model.engram.table.weight"])}
+        bad_p = {"model.embed_tokens.weight": eng_p["model.engram.table.weight"]}
+        _write_v2_checkpoint(eng_bad_role, shard_bins=[("t", ["model.embed_tokens.weight"])], entries=bad_e, payloads=bad_p, table_meta="fq4")
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_bad_role), "--out", str(self.root / "out_bad_role"), "--replace-tables"]),
+            0,
+        )
+
+        # 6. P1 #5: partial engram pack refused
+        eng_partial = self.root / "eng_partial"
+        _write_v2_checkpoint(
+            eng_partial,
+            shard_bins=[("t", sorted(eng_e))],
+            entries={k: dict(v, layer=0) for k, v in eng_e.items()},
+            payloads=eng_p,
+            table_meta="fq4",
+            partial={"layers": [0]},
+        )
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_partial), "--out", str(self.root / "out_part")]),
+            0,
+        )
+
+        # 7. P1 #6 & #7: index float/null total_size, duplicate keys, snapshot mismatch rejected
+        idx_bad = self.root / "idx_float_check"
+        shutil.copytree(out_live, idx_bad)
+        ip = idx_bad / "model.safetensors.index.json"
+        doc = json.loads(ip.read_text(encoding="utf-8"))
+        doc["metadata"]["total_size"] = float(doc["metadata"]["total_size"]) + 0.25
+        ip.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertNotEqual(fa.main(["verify", str(idx_bad), "--fast"]), 0)
+
+        doc["metadata"]["total_size"] = None
+        ip.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertNotEqual(fa.main(["verify", str(idx_bad), "--fast"]), 0)
+
+        eng_dev = self.root / "eng_20dev"
+        _write_v2_checkpoint(eng_dev, shard_bins=[("t", sorted(eng_e))], entries=eng_e, payloads=eng_p, table_meta="fq4", snapshot="2.0-dev")
+        self.assertNotEqual(
+            fa.main(["assemble", "--base", str(base_dir), "--engram", str(eng_dev), "--out", str(self.root / "out_snap_mix")]),
+            0,
+        )
+
+        # 8. P1 #9: unregistered .safetensors in a valid checkpoint folder fails verify
+        self.assertNotEqual(fa.main(["verify", str(user_st), "--fast"]), 0)
+
+        # 9. P1 #10: --verify-payloads + --no-verify rejected by parser
+        with self.assertRaises(SystemExit):
+            fa.build_parser().parse_args([
+                "assemble", "--base", "a", "--engram", "b", "--out", "c", "--verify-payloads", "--no-verify"
+            ])
 
 
 if __name__ == "__main__":
