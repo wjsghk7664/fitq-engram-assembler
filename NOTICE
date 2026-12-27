@@ -1,0 +1,11 @@
+fitq-engram-assembler
+Copyright 2026 wjsghk7664 (https://github.com/wjsghk7664/fitq-engram-assembler)
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Specification Attribution:
+- Clean-room Python assembler conforming to the FITQ 1.0 binary container
+  specification (FORMAT.md, Copyright 2026 Morrowmake,
+  https://github.com/Morrowmake/fitq), which is licensed under CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/). No source code from
+  Morrowmake/fitq is copied into this repository.
